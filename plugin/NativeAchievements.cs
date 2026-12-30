@@ -507,13 +507,17 @@ internal static class NativeAchievements
         internal List<string> Subcategories = new List<string>();
     }
 
+    private static Dictionary<string, RetailIcon> cachedRetailIcons;
+
     // Borrow the retail medallion/subcategory art by the non-localized ACHIEVEMENT_CATEGORY Icon code (general, gameplay, ...).
     private static Dictionary<string, RetailIcon> RetailIcons()
     {
+        if (cachedRetailIcons != null) return cachedRetailIcons;
         var icons = new Dictionary<string, RetailIcon>(StringComparer.OrdinalIgnoreCase);
         try
         {
-            foreach (AchievementCategoryDbfRecord record in GameDbf.AchievementCategory?.GetRecords() ?? new List<AchievementCategoryDbfRecord>())
+            var records = GameDbf.AchievementCategory?.GetRecords();
+            foreach (AchievementCategoryDbfRecord record in records ?? new List<AchievementCategoryDbfRecord>())
             {
                 string name = record?.Icon;
                 if (string.IsNullOrEmpty(name) || icons.ContainsKey(name)) continue;
@@ -521,6 +525,7 @@ internal static class NativeAchievements
                     Subcategories = (record.Subcategories ?? new List<AchievementSubcategoryDbfRecord>()).Where(sub => sub != null)
                         .OrderBy(sub => sub.SortOrder).Select(sub => sub.Icon).Where(icon => !string.IsNullOrEmpty(icon)).ToList() };
             }
+            if (icons.Count > 0) cachedRetailIcons = icons;
             if (!diagnosed)
                 log?.LogInfo("NATIVE_FEATS retail categories " + string.Join("; ", icons.Select(pair => pair.Key + "=" + pair.Value.Icon
                     + "[" + string.Join(",", pair.Value.Subcategories) + "]")));
@@ -612,11 +617,20 @@ internal static class NativeAchievements
         Retire(reason);
     }
 
+    private static JournalPopup cachedTabsPopup;
+    private static Transform cachedButtonManager;
+
     // Live: the left tab column is JournalPopup/Root/ButtonManager/{QuestButton, RewardButton, AchievementButton, ProfileButton}.
     // Only Feats is supported offline; the others are hidden (and TabSelected refuses them anyway).
     private static void HideUnsupportedTabs()
     {
-        Transform tabs = popup == null ? null : FindChild(popup.transform, "ButtonManager");
+        if (popup == null) return;
+        if (!ReferenceEquals(popup, cachedTabsPopup) || cachedButtonManager == null)
+        {
+            cachedTabsPopup = popup;
+            cachedButtonManager = FindChild(popup.transform, "ButtonManager");
+        }
+        Transform tabs = cachedButtonManager;
         if (tabs == null) return;
         foreach (Transform tab in tabs)
             if (tab.gameObject.activeSelf && tab.name.IndexOf("Achievement", StringComparison.OrdinalIgnoreCase) < 0)
@@ -646,6 +660,7 @@ internal static class NativeAchievements
     {
         if (active) log?.LogInfo("NATIVE_FEATS closed reason=" + reason);
         active = shown = false; generation++; widget = null; popup = null; ownerProfile = null;
+        cachedTabsPopup = null; cachedButtonManager = null;
         // Drop the snapshot: the points override and synthetic-id lookups fall back to retail until the next Open.
         reveal?.Cancel();
         feats = null; models.Clear(); boundStats.Clear();

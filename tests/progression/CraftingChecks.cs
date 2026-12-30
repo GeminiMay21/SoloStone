@@ -33,9 +33,8 @@ internal static class CraftingChecks
             ("CORE_EX1_012", CraftIneligibility.CoreCard),
             ("CS3_038", CraftIneligibility.CoreCard),
             ("CS2_029", CraftIneligibility.FreeCard),
-            ("EX1_007", CraftIneligibility.FreeCard),
-            ("BOT_914", CraftIneligibility.NotInCraftableSets),
-            ("DAL_800", CraftIneligibility.NotInCraftableSets),
+            ("BE_009", CraftIneligibility.NotInCraftableSets),
+            ("BE_044", CraftIneligibility.NotInCraftableSets),
             ("HERO_08", CraftIneligibility.HeroOrNonCard),
             ("CS2_034", CraftIneligibility.HeroOrNonCard),
             ("TB_BaconUps_002", CraftIneligibility.Premium) }) {
@@ -112,7 +111,7 @@ internal static class CraftingChecks
 
         view = new CraftLedgerView { Dust = 17,
             Counts = new Dictionary<string, int> { ["CATA_452"] = 5, ["CATA_458"] = 3, ["EDR_001"] = 2,
-                ["CS2_029"] = 8, ["CORE_EX1_012"] = 9, ["BOT_914"] = 7, ["NO_SUCH_CARD"] = 5, ["CATA_EVENT_000"] = 5, ["BE_036"] = 5 },
+                ["CS2_029"] = 8, ["CORE_EX1_012"] = 9, ["BE_009"] = 7, ["NO_SUCH_CARD"] = 5, ["CATA_EVENT_000"] = 5, ["BE_036"] = 5 },
             Acquired = new Dictionary<string, int> { ["CATA_452"] = 2, ["CATA_458"] = 1 } };
         plan = LocalCrafting.PlanMassDisenchant(view);
         Check(plan.Ok && plan.DustDelta == 1660 && plan.Cards.Count == 2, "mass credits eligible extras once");
@@ -135,7 +134,7 @@ internal static class CraftingChecks
         foreach (var rarity in new[] { ("CATA_452", LocalTokenRarity.Common), ("EDR_001", LocalTokenRarity.Rare),
             ("CATA_493", LocalTokenRarity.Epic), ("CATA_458", LocalTokenRarity.Legendary) })
             Check(LocalCrafting.TryGetTokenRarity(rarity.Item1, out var found) && found == rarity.Item2, "token rarity: " + rarity.Item1);
-        Check(!LocalCrafting.TryGetTokenRarity("CORE_EX1_012", out _) && !LocalCrafting.TryGetTokenRarity("BOT_914", out _)
+        Check(!LocalCrafting.TryGetTokenRarity("CORE_EX1_012", out _) && !LocalCrafting.TryGetTokenRarity("BE_009", out _)
             && !LocalCrafting.TryGetTokenRarity(null, out _), "uncraftable cards take no token");
         var legendaryToken = new LocalCardTokens { Legendary = 1 };
         plan = LocalCrafting.PlanBatch(Tokened(0, "CATA_458", 0, legendaryToken), "CATA_458", CraftDirection.Craft, 1, 0);
@@ -159,6 +158,32 @@ internal static class CraftingChecks
         var massTokens = Tokened(0, "CATA_458", 3, legendaryToken);
         plan = LocalCrafting.PlanMassDisenchant(massTokens);
         Check(plan.Ok && plan.DustDelta == 1600 && plan.TokenRarity == null, "mass disenchant unaffected by tokens");
+        // Premium mass disenchant: locked copies stay protected, playset stays intact, Normal untouched unless > playset.
+        Check(LocalCrafting.PremiumMassExtras(2, 0, "CATA_452") == 0
+            && LocalCrafting.PremiumMassExtras(3, 1, "CATA_452") == 1
+            && LocalCrafting.PremiumMassExtras(3, 0, "CATA_452") == 0
+            && LocalCrafting.PremiumMassExtras(3, 3, "CATA_452") == 1
+            && LocalCrafting.PremiumMassExtras(2, 2, "CATA_458") == 1
+            && LocalCrafting.PremiumMassExtras(1, 1, "CATA_458") == 0, "PremiumMassExtras bounds");
+        var mixedMass = new CraftLedgerView {
+            Dust = 0,
+            Counts = new Dictionary<string, int> { ["CATA_452"] = 2 },
+            Acquired = new Dictionary<string, int> { ["CATA_452"] = 2 },
+            PremiumCounts = new Dictionary<(string, int), int> {
+                [("CATA_452", 1)] = 3, [("CATA_452", 2)] = 2, [("CATA_458", 3)] = 2, [("CATA_EVENT_000", 1)] = 5
+            },
+            DisenchantablePremiumCounts = new Dictionary<(string, int), int> {
+                [("CATA_452", 1)] = 1, [("CATA_452", 2)] = 0, [("CATA_458", 3)] = 1, [("CATA_EVENT_000", 1)] = 5
+            }
+        };
+        plan = LocalCrafting.PlanMassDisenchant(mixedMass);
+        Check(plan.Ok && plan.DustDelta == 1800 && plan.Cards.Count == 2
+            && plan.Cards.Any(c => c.CardId == "CATA_452" && c.Premium == 1 && c.CountDelta == -1)
+            && plan.Cards.Any(c => c.CardId == "CATA_458" && c.Premium == 3 && c.CountDelta == -1),
+            "mixed premium mass plan sweeps only sellable extra premiums and skips grant-only cards");
+        // Fails closed when PremiumCounts is supplied without DisenchantablePremiumCounts.
+        mixedMass.DisenchantablePremiumCounts = null;
+        Refused(LocalCrafting.PlanMassDisenchant(mixedMass));
         Console.WriteLine("PASS craft token planning: rarity match, one copy, no premium, disenchant and mass unaffected");
         Console.WriteLine("PASS crafting prices, eligibility, batch and mass planning");
     }
@@ -172,7 +197,9 @@ internal static class CraftingChecks
             profile.CommitChange(next => { next.DustBalance = 10000; return true; });
             var ledger = new LocalCraftingLedger(profile);
 
-            foreach (string id in new[] { "CS2_181", "EX1_091", "EX1_402", "EX1_556" })
+            foreach (string id in new[] { "CS2_181", "EX1_091", "EX1_402", "EX1_556", "EX1_179", "EX1_186", "EX1_187", "EX1_190", "EX1_116", "CS2_028",
+                "CORE_CS2_231", "CORE_EDR_004", "CORE_FP1_011", "CORE_VAN_EX1_572",
+                "EX1_007", "EX1_335", "EX1_603", "NEW1_012", "EX1_284" })
             {
                 Check(LocalCrafting.GetIneligibility(id) == CraftIneligibility.None, "admitted Wild pack card is eligible: " + id);
                 Check(LocalCrafting.TryGetPrice(id, out int buy, out int sell) && buy > 0 && sell > 0,

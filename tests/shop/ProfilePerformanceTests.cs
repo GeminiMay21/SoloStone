@@ -124,6 +124,33 @@ internal static class ProfilePerformanceTests
         };
         var snapshot = typeof(LocalProfile).GetMethod("Snapshot", BindingFlags.Instance | BindingFlags.NonPublic)!;
         Measure("Snapshot (500 purchases, 150 tier-reward matches)", () => GC.KeepAlive(snapshot.Invoke(profile, null)));
+        // Measure 500-receipt Purchase validation (uses ReceiptProductRef with zero XML clones per receipt)
+        // and 40-pack mass open + single-pass validation on a separate fixture.
+        string massPath = Path.Combine(root, "performance-mass.xml");
+        using (var massProfile = new LocalProfile(massPath))
+        {
+            massProfile.CommitChange(next => {
+                next.GoldBalance = LocalEconomy.PackPrice * 40;
+                next.UnopenedPacks.Add(new LocalPackCount { PackType = FairPackRules.Standard, Count = 40 });
+                return true;
+            });
+            timer.Restart();
+            var batch = massProfile.BeginNativePacks(FairPackRules.Standard, 40);
+            double massMs = timer.Elapsed.TotalMilliseconds;
+            Console.WriteLine($"PERF BeginNativePacks(40) + validate + backup: {massMs:F2} ms ({batch.Count} packs)");
+            massProfile.CompleteNativePackReveal(massProfile.PackSequence, batch.SelectMany(p => p.Cards.Select(c => c.Key)));
+            // Create 10 distinct backups then measure single-pass Create.
+            for (int i = 0; i < 10; i++)
+            {
+                massProfile.CommitChange(next => { next.GoldBalance += 1; return true; });
+                LocalProfileBackups.Create(massPath, File.ReadAllBytes(massPath), "match", LocalProfile.SaveVersion);
+            }
+            massProfile.CommitChange(next => { next.GoldBalance += 1; return true; });
+            byte[] latestBytes = File.ReadAllBytes(massPath);
+            timer.Restart();
+            LocalProfileBackups.Create(massPath, latestBytes, "match", LocalProfile.SaveVersion);
+            Console.WriteLine($"PERF LocalProfileBackups.Create with 10 backups: {timer.Elapsed.TotalMilliseconds:F2} ms");
+        }
         foreach (var timing in timings) Console.WriteLine($"PERF {timing.Name}: {timing.Milliseconds:F2} ms (budget {timing.Budget:F0} ms)");
         foreach (var timing in timings)
             if (timing.Milliseconds >= timing.Budget) throw new Exception($"Performance regression: {timing.Name} {timing.Milliseconds:F2} ms >= {timing.Budget} ms");

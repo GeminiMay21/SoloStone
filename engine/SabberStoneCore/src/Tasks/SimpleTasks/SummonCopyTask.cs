@@ -11,6 +11,7 @@
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 // GNU Affero General Public License for more details.
 #endregion
+using System;
 using System.Collections.Generic;
 using SabberStoneCore.Actions;
 using SabberStoneCore.Auras;
@@ -111,6 +112,7 @@ namespace SabberStoneCore.Tasks.SimpleTasks
                         // #192: a resummoned Soldier keeps the tier it died at, never the controller's current one.
                         HeraldRules.PreserveTier(entities[i], minion);
                     }
+                    StarshipRules.CopyState(entities[i] as Minion, minion, copiedAttachments: false);
 					Generic.SummonBlock.Invoke(game, minion,
 						SummonTask.GetPosition(in source, _side, stack?.Number ?? 0, ref alternateCount),
 						source);
@@ -134,12 +136,17 @@ namespace SabberStoneCore.Tasks.SimpleTasks
 					    (controller != game.CurrentPlayer || minion.HasCharge || minion.IsRush))
 						tags[GameTag.EXHAUSTED] = 0;
                     tags.Remove(OutcastRules.PlayedFromEdgeTag);
+                    tags.Remove(QuickdrawRules.PrimaryTag);
                     tags.Remove(HealingRules.DamageWound); // a living copy is never mortally wounded
 
 					if (minion.Controller != controller)
 						tags[GameTag.CONTROLLER] = controller.PlayerId;
 
-					int zonePosition = SummonTask.GetPosition(in source, _side, stack?.Number ?? 0, ref alternateCount);
+					bool sourceRemovedMinion = source is Minion && source.Zone != controller.BoardZone;
+					int zonePosition = _side == SummonSide.DEFAULT && !sourceRemovedMinion
+						&& minion.Controller == controller && minion.Zone == controller.BoardZone
+						? Math.Min(minion.ZonePosition + 1, controller.BoardZone.SlotCount)
+						: SummonTask.GetPosition(in source, _side, stack?.Number ?? 0, ref alternateCount);
 
 					var copy = (Minion)Entity.FromCard(in controller, minion.Card, tags);
 					minion.CopyInternalAttributes(copy);
@@ -182,6 +189,7 @@ namespace SabberStoneCore.Tasks.SimpleTasks
 
                     OldGodRules.CopyState(minion,copy);
 					PayloadRules.CopyState(minion, copy);
+                    StarshipRules.CopyState(minion, copy, copiedAttachments: true);
                     // A board-copied Herald Soldier keeps its scaled Cost: ConfigureSummon wrote it as a non-persistent
                     // scalar no copied enchantment re-applies. CopyableScalar carries any further explicit scalar cost
                     // unchanged, so the scaled base never clobbers it.

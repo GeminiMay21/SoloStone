@@ -80,19 +80,31 @@ public sealed partial class LocalProfile
     // matches stay in the ledger but have no deck to show them under.
     internal IReadOnlyList<DeckStatsEntry> DeckStatsBook()
     {
-        var entries = new List<DeckStatsEntry>();
-        var keys = data.Matches.Where(match => match?.Deck != null && IsDeckStatsMatch(match)).Select(match => match.Deck)
-            .Distinct(StringComparer.Ordinal).ToList();
-        var customs = CustomDecks;
-        foreach (string matchKey in keys)
+        var matches = data.Matches;
+        var byKey = new Dictionary<string, List<LocalMatchRecord>>(StringComparer.Ordinal);
+        string legacyKey = "custom:" + LegacyCustomDeckId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        foreach (var match in matches)
         {
-            string key = matchKey == "custom" ? "custom:" + LegacyCustomDeckId.ToString(System.Globalization.CultureInfo.InvariantCulture) : matchKey;
-            if (entries.Any(entry => entry.Key == key)) continue;
+            if (match?.Deck == null || !IsDeckStatsMatch(match)) continue;
+            string key = match.Deck == "custom" ? legacyKey : match.Deck;
+            if (!byKey.TryGetValue(key, out var list))
+            {
+                list = new List<LocalMatchRecord>();
+                byKey[key] = list;
+            }
+            list.Add(match);
+        }
+        var customsById = new Dictionary<string, LocalCustomDeck>(StringComparer.Ordinal);
+        foreach (var custom in CustomDecks)
+            customsById["custom:" + custom.Id.ToString(System.Globalization.CultureInfo.InvariantCulture)] = custom;
+        var entries = new List<DeckStatsEntry>(byKey.Count);
+        foreach (var pair in byKey)
+        {
+            string key = pair.Key;
             string name = null, hero = null; IReadOnlyList<string> cards = null;
             if (key.StartsWith("custom:", StringComparison.Ordinal))
             {
-                var deck = customs.FirstOrDefault(custom => "custom:" + custom.Id.ToString(System.Globalization.CultureInfo.InvariantCulture) == key);
-                if (deck == null) continue;
+                if (!customsById.TryGetValue(key, out var deck)) continue;
                 name = deck.Name; hero = deck.Hero; cards = deck.Cards.ToList();
             }
             else
@@ -102,7 +114,7 @@ public sealed partial class LocalProfile
                 if (deck == null) continue;
                 name = deck.Name; hero = deck.Hero; cards = deck.CardIds;
             }
-            var stats = DeckStatsFor(key);
+            var stats = DeckStats.Of(pair.Value.Select(StatsGame));
             if (stats.Games == 0) continue;
             string heroClass = null;
             try { heroClass = hero == null ? null : LocalDecks.HeroClass(hero).ToString(); } catch (Exception) { }

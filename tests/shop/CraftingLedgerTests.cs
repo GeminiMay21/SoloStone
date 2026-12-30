@@ -91,8 +91,21 @@ internal static class CraftingLedgerTests
         foreach (var card in LocalDecks.KnownBundleAndSideboardCards.Where(LocalCardCatalog.InActiveMeta))
             Check(set.Contains(card.Id) == card.Collectible, card.Collectible ? "Fabled primary/sideboard owner is natively collectible: " + card.Id
                 : "Fabled companion stays out of the native pool: " + card.Id);
-        Check(!LocalCrafting.CraftableCardIds.Any(LocalCardCatalog.IsCore), "Core cards are added only through the existing catalogue");
-        Check(pool.Count < 4500, "native pool stays bounded: " + pool.Count);
+        foreach (string id in LocalDecks.FreeLegacyIds)
+        {
+            Check(set.Contains(id) && NativeUIProjection.IsNativeCollectible(id, null),
+                "L01 Basic/Legacy card is natively collectible: " + id);
+            Check(NativeUIProjection.ForcesWildPlayability(true, id) && !NativeUIProjection.ForcesWildPlayability(false, id),
+                "L01 Basic/Legacy card forces Wild playability when active only: " + id);
+            Check(LocalCrafting.GetIneligibility(id) == CraftIneligibility.FreeCard && !LocalCrafting.CraftableCardIds.Contains(id),
+                "L01 Basic/Legacy card stays uncraftable: " + id);
+        }
+        Check(!LocalDecks.IsLegalWildCard("VAN_CS2_029") && !NativeUIProjection.ForcesWildPlayability(true, "VAN_CS2_029"),
+            "Classic VAN_ printings stay excluded from Wild playability");
+        Check(!LocalCrafting.CraftableCardIds.Any(LocalCoreProgression.ById.ContainsKey)
+            && !LocalCrafting.CraftableCardIds.Any(id => LocalCardCatalog.IsCore(id) && !LocalDecks.IsAdmittedWildCard(id)),
+            "Core cards are added only through the existing catalogue");
+        Check(pool.Count < 7000, "native pool stays bounded: " + pool.Count);
         Console.WriteLine("PASS native collectible pool " + pool.Count + " ids (" + LocalCrafting.CraftableCardIds.Count + " craftable)");
     }
 
@@ -507,7 +520,11 @@ internal static class CraftingLedgerTests
                 Unchanged(p, premiumPath, () => LocalCrafting.CommitPremiumBatch(p, price.Item1, premium, CraftDirection.Craft, 1, 2));
                 Unchanged(p, premiumPath, () => LocalCrafting.CommitPremiumBatch(p, price.Item1, premium, CraftDirection.Disenchant, 1, 1));
                 Unchanged(p, premiumPath, () => LocalCrafting.CommitPremiumBatch(p, price.Item1, premium, CraftDirection.Disenchant, 3, 2));
-                Unchanged(p, premiumPath, ledger.CommitMassDisenchant);
+                if (price.Item1 != Legendary)
+                    Unchanged(p, premiumPath, ledger.CommitMassDisenchant);
+                else
+                    Check(ledger.PlanMassDisenchant().Ok && ledger.PlanMassDisenchant().DustDelta == price.Item2,
+                        "2 unprotected Legendary premiums expose 1 mass extra");
                 foreach (string stage in new[] { "write", "flush", "replace" }) {
                     p.CommitFailure = point => { if (point == stage) throw new IOException("injected " + stage); };
                     Unchanged(p, premiumPath, () => LocalCrafting.CommitPremiumBatch(p, price.Item1, premium, CraftDirection.Disenchant, 1, 2));
@@ -599,7 +616,8 @@ internal static class CraftingLedgerTests
                 && p.ProgressionGrantedCount(earnedCard, earnedPremium) == earnedOwned, "extra copy sells at the table value and grants stay intact");
         }
 
-        // Catches mass disenchant consuming premium copies, which would silently destroy earned rewards.
+        // Issue #8 Option 1: Mass Disenchant sweeps sellable extra pack/crafted premium copies (Golden/Signature/Diamond),
+        // keeps progression-granted copies locked, never dips below a playset, and leaves Normal copies untouched unless normal > playset.
         string massPremium = Fresh("mass-premium", 0, d => {
             foreach (var card in FairPackRules.Eligible("CATACLYSM", 1).Where(c => c.Rarity == Rarity.COMMON || c.Rarity == Rarity.LEGENDARY))
                 d.Collection.Add(new LocalCardCount { Id = card.Id, Count = 0, Acquired = Cap(card) });
@@ -608,14 +626,77 @@ internal static class CraftingLedgerTests
             foreach (string id in new[] { Common, Legendary }) foreach (int premium in new[] { 1, 2, 3 })
                 d.PremiumCollection.Add(new LocalCardCount { Id = id, Premium = premium, Count = 3, Acquired = 2 });
         });
+        string massExpectedMemory;
         using (var p = new LocalProfile(massPremium)) {
             var ledger = new LocalCraftingLedger(p);
-            Check(ledger.CommitMassDisenchant().Ok && p.OwnedCount(Common) == 2 && p.OwnedCount(Legendary) == 1
-                && p.DustBalance == 2 * 20 + 2 * 800, "mass disenchant pays Normal extras only");
-            foreach (string id in new[] { Common, Legendary }) foreach (int premium in new[] { 1, 2, 3 })
-                Check(p.OwnedCount(id, premium) == 3, "mass disenchant left premium copies untouched");
-            Check(Read(massPremium).PremiumCollection.All(row => row.Count == 3), "premium rows durable after mass disenchant");
+            var preview = ledger.PlanMassDisenchant();
+            // Normal extras: Common (4-2=2 * 20 = 40) + Legendary (3-1=2 * 800 = 1600) = 1640.
+            // Premium extras (all pack/unprotected): Common (3-2=1 * 200 * 3 qualities = 600) + Legendary (3-1=2 * 1600 * 3 qualities = 9600) = 10200.
+            long expectedDust = (2 * 20 + 2 * 800) + (3 * 1 * 200 + 3 * 2 * 1600);
+            Check(preview.Ok && preview.DustDelta == expectedDust && preview.Cards.Count == 8,
+                "mass disenchant preview matches Normal + sellable premium extras");
+            var committed = ledger.CommitMassDisenchant();
+            Check(committed.Ok && committed.DustDelta == expectedDust
+                && p.OwnedCount(Common) == 2 && p.OwnedCount(Legendary) == 1
+                && p.DustBalance == expectedDust, "mass disenchant pays Normal + sellable premium extras");
+            foreach (int premium in new[] { 1, 2, 3 }) {
+                Check(p.OwnedCount(Common, premium) == 2, "mass disenchant kept Common playset for premium " + premium);
+                Check(p.OwnedCount(Legendary, premium) == 1, "mass disenchant kept Legendary playset for premium " + premium);
+            }
+            // Preview/commit parity: a second mass disenchant is refused with nothing left to sell.
+            Unchanged(p, massPremium, ledger.CommitMassDisenchant);
+            massExpectedMemory = Memory(p);
         }
+        using (var p = new LocalProfile(massPremium))
+            Check(Memory(p) == massExpectedMemory && Read(massPremium).LastCraft.Cards.Count == 8,
+                "mass premium disenchant receipt reloads cleanly without replay");
+
+        // Mixed ownership & locked-only progression Goldens & Normal copies untouched:
+        var massGrantReward = LocalClassRewards.ActiveRewards.First(r => r.Premium == 1 && r.Copies == 2
+            && LocalCrafting.TryGetPrice(r.CardId, 1, out _, out _));
+        string massLockedOnly = Fresh("mass-locked-only", 0, d => {
+            d.ClassXp.Single(x => x.Hero == massGrantReward.Hero).Xp = LocalCoreProgression.LevelThresholds[massGrantReward.Level - 1];
+            d.Collection.Add(new LocalCardCount { Id = massGrantReward.CardId, Count = 2, Acquired = 2 });
+        });
+        using (var p = new LocalProfile(massLockedOnly)) {
+            var ledger = new LocalCraftingLedger(p);
+            Check(p.OwnedCount(massGrantReward.CardId, 1) == 2
+                && p.ProgressionGrantedCount(massGrantReward.CardId, 1) == 2
+                && p.DisenchantablePremiumCount(massGrantReward.CardId, 1) == 0, "fixture has 2 locked progression Goldens");
+            Refused(ledger.PlanMassDisenchant());
+            Unchanged(p, massLockedOnly, ledger.CommitMassDisenchant);
+            Check(p.OwnedCount(massGrantReward.CardId, 0) == 2 && p.OwnedCount(massGrantReward.CardId, 1) == 2,
+                "2 Normals + 2 locked Goldens: neither touched by mass disenchant");
+        }
+        var massMixedData = Read(massLockedOnly);
+        massMixedData.PremiumCollection.Single(row => row.Id == massGrantReward.CardId && row.Premium == 1).Count = 3;
+        Write(massLockedOnly, massMixedData);
+        using (var p = new LocalProfile(massLockedOnly)) {
+            var ledger = new LocalCraftingLedger(p);
+            LocalCrafting.TryGetPrice(massGrantReward.CardId, 1, out _, out int goldenSell);
+            var preview = ledger.PlanMassDisenchant();
+            Check(preview.Ok && preview.DustDelta == goldenSell && preview.Cards.Count == 1
+                && preview.Cards[0].CardId == massGrantReward.CardId && preview.Cards[0].Premium == 1
+                && preview.Cards[0].CountDelta == -1,
+                "mixed 2 locked + 1 pack Golden previews exactly 1 sellable Golden extra");
+            foreach (string stage in new[] { "write", "flush", "replace" }) {
+                p.CommitFailure = point => { if (point == stage) throw new IOException("injected " + stage); };
+                Unchanged(p, massLockedOnly, ledger.CommitMassDisenchant);
+            }
+            p.CommitFailure = null;
+            var committed = ledger.CommitMassDisenchant();
+            Check(committed.Ok && committed.DustDelta == goldenSell && p.DustBalance == goldenSell
+                && p.OwnedCount(massGrantReward.CardId, 1) == 2
+                && p.ProgressionGrantedCount(massGrantReward.CardId, 1) == 2
+                && p.DisenchantablePremiumCount(massGrantReward.CardId, 1) == 0
+                && p.OwnedCount(massGrantReward.CardId, 0) == 2,
+                "mixed mass disenchant sells exactly 1 pack Golden, preserves 2 locked Goldens and 2 Normals");
+            massExpectedMemory = Memory(p);
+        }
+        using (var p = new LocalProfile(massLockedOnly))
+            Check(Memory(p) == massExpectedMemory && p.OwnedCount(massGrantReward.CardId, 1) == 2
+                && p.OwnedCount(massGrantReward.CardId, 0) == 2,
+                "mixed mass disenchant survives restart cleanly");
 
         // Catches premium sales that skip the saved-deck rule: the recipe must survive but become incomplete.
         string premiumDeck = Fresh("premium-deck", setup: d => {
@@ -670,7 +751,7 @@ internal static class CraftingLedgerTests
             Check(ledger.CommitBatch(Common, CraftDirection.Craft, 1, 0).Ok && p.Acquired[Common] == 2, "recraft caps lifetime acquisition");
             Unchanged(p, path, () => ledger.CommitBatch(Common, CraftDirection.Craft, 1, 0)); // Stale view.
             Unchanged(p, path, () => ledger.CommitBatch(Common, CraftDirection.Craft, 2, 1));
-            Unchanged(p, path, () => ledger.CommitBatch("BOT_914", CraftDirection.Craft, 1, 0));
+            Unchanged(p, path, () => ledger.CommitBatch("BE_009", CraftDirection.Craft, 1, 0));
             Unchanged(p, path, () => ledger.CommitMassDisenchant());
         }
         string poor = Fresh("poor", 39);
@@ -864,7 +945,7 @@ internal static class CraftingLedgerTests
         using (var p = new LocalProfile(tokenPath)) {
             var ledger = new LocalCraftingLedger(p);
             Check(ledger.CraftsWithToken(Legendary) && ledger.CraftsWithToken(Epic) && !ledger.CraftsWithToken(Common)
-                && !ledger.CraftsWithToken("CORE_EX1_012") && !ledger.CraftsWithToken("BOT_914"), "token eligibility by rarity and craftability");
+                && !ledger.CraftsWithToken("CORE_EX1_012") && !ledger.CraftsWithToken("BE_009"), "token eligibility by rarity and craftability");
             var plan = ledger.CommitBatch(Legendary, CraftDirection.Craft, 1, 0);
             Check(plan.Ok && plan.DustDelta == 0 && plan.TokenRarity == LocalTokenRarity.Legendary && ledger.DustBalance == 100
                 && ledger.OwnedCount(Legendary) == 1 && p.Acquired[Legendary] == 1 && p.CardTokenCount(LocalTokenRarity.Legendary) == 1,

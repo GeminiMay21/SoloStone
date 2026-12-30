@@ -130,9 +130,15 @@ namespace SabberStoneCore.Model
 
         private static bool IsMonsterHuntHero(Card card) => card?.Id.StartsWith("GILA_", StringComparison.Ordinal) == true;
 
-        public Card MatchCard(Card card) =>
-            _gameConfig.Coop ? CardSets.Client.Adventures.NefarianRises.NefarianBoss.Printing(card)
+        public Card MatchCard(Card card)
+        {
+            var resolved = _gameConfig.Coop ? CardSets.Client.Adventures.NefarianRises.NefarianBoss.Printing(card)
                 : Loader.ClassicMatchCatalog.Resolve(this, card);
+            if (resolved != null && resolved.Id == DeckbuildingRules.Zilliax
+                && resolved[GameTag.MODULAR_ENTITY_PART_1] == 0 && State == State.RUNNING)
+                return GeneratedDefinitionRules.RandomZilliax(this);
+            return resolved;
+        }
 
 		/// <summary>The match's random pool policy (see <see cref="GameConfig.PoolFormat"/>).</summary>
 		public GenerationFormat PoolFormat => _gameConfig.EffectivePoolFormat;
@@ -146,6 +152,9 @@ namespace SabberStoneCore.Model
 		public long Seed { get; }
 
 		public void SetRandomSeed(long seed) => Random.SetSeed(seed);
+
+		/// <summary>Random numbers drawn since the last seeding.</summary>
+		public long RandomDraws => Random.DrawCount;
 
 		///// <summary>
 		///// Gets or sets the list of splitted (and fully resolved) games, derived from this game.
@@ -374,13 +383,37 @@ namespace SabberStoneCore.Model
 			// add power history create game
 			if (history) PowerHistory.Add(PowerHistoryBuilder.CreateGame(this, _players));
 
+			WhizbangRules.RecipeDeck p1Recipe = null, p2Recipe = null;
+			if (WhizbangRules.TryGetPrebuiltCardId(gameConfig.Player1Deck, out string p1Prebuilt))
+			{
+				DeckbuildingRules.Validate(new[] { p1Prebuilt }, gameConfig.Player1Sideboards, gameConfig.FormatType, drafted: gameConfig.DraftedDecks);
+				p1Recipe = WhizbangRules.SelectDeck(p1Prebuilt, Seed, 1);
+			}
+			if (WhizbangRules.TryGetPrebuiltCardId(gameConfig.Player2Deck, out string p2Prebuilt))
+			{
+				DeckbuildingRules.Validate(new[] { p2Prebuilt }, gameConfig.Player2Sideboards, gameConfig.FormatType, drafted: gameConfig.DraftedDecks);
+				p2Recipe = WhizbangRules.SelectDeck(p2Prebuilt, Seed, 2);
+			}
+			if (p1Recipe != null || p2Recipe != null)
+			{
+				// Freeze rolled Start-of-Game banners separately from run loadouts so pre-start clones
+				// (including CloneForSimulation with a derived seed) keep the exact expanded recipe banner
+				// without mutating Player1Loadout/Player2Loadout or passive-slot alignment.
+				_player1PrebuiltStartOfGameCardId = p1Recipe?.StartOfGameCardId;
+				_player2PrebuiltStartOfGameCardId = p2Recipe?.StartOfGameCardId;
+			}
+
 			if (setupHeroes)
 			{
-				_players[0].AddHeroAndPower(gameConfig.Player1HeroCard ?? Cards.HeroCard(gameConfig.Player1HeroClass), gameConfig.Player1HeroPower);
+				var p1HeroCard = p1Recipe != null ? Cards.FromId(p1Recipe.HeroId) : gameConfig.Player1HeroCard ?? Cards.HeroCard(gameConfig.Player1HeroClass);
+				var p1PowerCard = p1Recipe != null ? (p1Recipe.HeroPowerId != null ? Cards.FromId(p1Recipe.HeroPowerId) : null) : gameConfig.Player1HeroPower;
+				_players[0].AddHeroAndPower(p1HeroCard, p1PowerCard);
 				_players[0].BaseClass = _players[0].HeroClass;
 				ApplyStartingHealth(_players[0], gameConfig.Player1StartingHealth);
 
-				_players[1].AddHeroAndPower(gameConfig.Player2HeroCard ?? Cards.HeroCard(gameConfig.Player2HeroClass), gameConfig.Player2HeroPower);
+				var p2HeroCard = p2Recipe != null ? Cards.FromId(p2Recipe.HeroId) : gameConfig.Player2HeroCard ?? Cards.HeroCard(gameConfig.Player2HeroClass);
+				var p2PowerCard = p2Recipe != null ? (p2Recipe.HeroPowerId != null ? Cards.FromId(p2Recipe.HeroPowerId) : null) : gameConfig.Player2HeroPower;
+				_players[1].AddHeroAndPower(p2HeroCard, p2PowerCard);
 				_players[1].BaseClass = _players[1].HeroClass;
 				ApplyStartingHealth(_players[1], gameConfig.Player2StartingHealth);
 			}
@@ -391,25 +424,35 @@ namespace SabberStoneCore.Model
 			OneTurnEffectEnchantments = new List<Enchantment>();
 
             bool reverseDecks = !gameConfig.Shuffle && !gameConfig.DrawWithRandom;
-            if (reverseDecks) gameConfig.Player2Deck?.Reverse();
+            if (reverseDecks && p2Recipe == null) gameConfig.Player2Deck?.Reverse();
 
             // Keep the configured player deck aligned with its slots across restarts.
-            if (gameConfig.Player1Deck != null)
-                foreach (var card in reverseDecks ? gameConfig.Player1Deck.AsEnumerable().Reverse() : gameConfig.Player1Deck)
+            var p1SourceDeck = p1Recipe != null ? p1Recipe.CardIds.Select(Cards.FromId).ToList() : gameConfig.Player1Deck;
+            var p1Zilliax = p1Recipe == null ? DeckbuildingRules.ResolveZilliax(p1SourceDeck, gameConfig.Player1Sideboards, gameConfig.FormatType) : null;
+            if (p1SourceDeck != null)
+                foreach (var card in reverseDecks ? p1SourceDeck.AsEnumerable().Reverse() : p1SourceDeck)
                 {
-                    Player1.DeckCards.Add(card);
-                    FromCard(Player1, card, null, Player1.DeckZone);
+                    var resolved = card.Id == DeckbuildingRules.Zilliax && p1Zilliax != null ? p1Zilliax : card;
+                    Player1.DeckCards.Add(resolved);
+                    FromCard(Player1, resolved, null, Player1.DeckZone);
                 }
-			gameConfig.Player2Deck?.ForEach(p =>
-			{
-				Player2.DeckCards.Add(p);
-				FromCard(Player2, p, null, Player2.DeckZone);
-			});
-            DeckbuildingRules.Bind(Player1, gameConfig.Player1Sideboards, gameConfig.FormatType, gameConfig.DraftedDecks);
-            DeckbuildingRules.Bind(Player2, gameConfig.Player2Sideboards, gameConfig.FormatType, gameConfig.DraftedDecks);
+            var p2SourceDeck = p2Recipe != null ? p2Recipe.CardIds.Select(Cards.FromId).ToList() : gameConfig.Player2Deck;
+            var p2Zilliax = p2Recipe == null ? DeckbuildingRules.ResolveZilliax(p2SourceDeck, gameConfig.Player2Sideboards, gameConfig.FormatType) : null;
+            if (p2SourceDeck != null)
+                foreach (var p in reverseDecks && p2Recipe != null ? p2SourceDeck.AsEnumerable().Reverse() : p2SourceDeck)
+                {
+                    var resolved = p.Id == DeckbuildingRules.Zilliax && p2Zilliax != null ? p2Zilliax : p;
+                    Player2.DeckCards.Add(resolved);
+                    FromCard(Player2, resolved, null, Player2.DeckZone);
+                }
+            bool enforcePlayer1Classes = gameConfig.EnforceConstructedClasses && !gameConfig.DraftedDecks
+                && !gameConfig.HasRunSetup && !gameConfig.Coop && !gameConfig.SearchCopy;
+            bool enforcePlayer2Classes = enforcePlayer1Classes && !gameConfig.AllowUnrestrictedPlayer2Deck;
+            if (p1Recipe == null) DeckbuildingRules.Bind(Player1, gameConfig.Player1Sideboards, gameConfig.FormatType, gameConfig.DraftedDecks, enforcePlayer1Classes);
+            if (p2Recipe == null) DeckbuildingRules.Bind(Player2, gameConfig.Player2Sideboards, gameConfig.FormatType, gameConfig.DraftedDecks, enforcePlayer2Classes);
 			if (gameConfig.DrawWithRandom)
 			{
-				gameConfig.Shuffle = false;
+				_gameConfig.Shuffle = false;
 				_players[0].DeckZone.DrawWithRandom = true;
 				_players[1].DeckZone.DrawWithRandom = true;
 			}
@@ -449,6 +492,8 @@ namespace SabberStoneCore.Model
 
 			OfflinePools = game.OfflinePools;
 			_gameConfig = game._gameConfig.Clone();
+			_player1PrebuiltStartOfGameCardId = game._player1PrebuiltStartOfGameCardId;
+			_player2PrebuiltStartOfGameCardId = game._player2PrebuiltStartOfGameCardId;
 			EnableCorpses = game.EnableCorpses;
 			_gameConfig.EnableCorpses = EnableCorpses;
 			_gameConfig.Logging = logging;
@@ -592,6 +637,9 @@ namespace SabberStoneCore.Model
 
         internal bool ResolvingPlayerAction => _snapshotOperationDepth != 0;
         [NonSerialized] private bool _interruptedAction;
+        [NonSerialized] internal HashSet<int> FiringSecrets;
+        [NonSerialized] private string _player1PrebuiltStartOfGameCardId;
+        [NonSerialized] private string _player2PrebuiltStartOfGameCardId;
 
         public bool Process(PlayerTask gameTask)
         {
@@ -620,6 +668,9 @@ namespace SabberStoneCore.Model
             if (gameTask is ActivateTitanTask titanActivation &&
                 (titanActivation.Game != this || titanActivation.DecisionId != _optionsDecisionId ||
                  !TitanRules.CanUse(titanActivation.Controller,titanActivation.Source as Minion,titanActivation.ChooseOne,titanActivation.ActionTarget))) return false;
+            if (gameTask is LaunchStarshipTask starshipLaunch &&
+                (starshipLaunch.Game != this || starshipLaunch.DecisionId != _optionsDecisionId ||
+                 !StarshipRules.CanLaunch(starshipLaunch.Controller, starshipLaunch.Source as Minion))) return false;
             if (gameTask is ActivateOldGodTask godActivation &&
                 (godActivation.Game != this || godActivation.DecisionId != _optionsDecisionId ||
                  !(godActivation.Source is Minion god) || !OldGodRules.CanActivate(godActivation.Controller, god))) return false;
@@ -851,8 +902,10 @@ namespace SabberStoneCore.Model
 				// Filling consumes RNG; pin first, preserving player 1/player 2/start draw order.
 				if (_gameConfig.FillDecks)
 				{
-					Player1.DeckZone.Fill(_gameConfig.FillDecksPredictably ? GameConfig.UnPredictableCardIDs : null);
-					Player2.DeckZone.Fill(_gameConfig.FillDecksPredictably ? GameConfig.UnPredictableCardIDs : null);
+					if (!WhizbangRules.TryGetPrebuiltCardId(_gameConfig.Player1Deck, out _))
+						Player1.DeckZone.Fill(_gameConfig.FillDecksPredictably ? GameConfig.UnPredictableCardIDs : null);
+					if (!WhizbangRules.TryGetPrebuiltCardId(_gameConfig.Player2Deck, out _))
+						Player2.DeckZone.Fill(_gameConfig.FillDecksPredictably ? GameConfig.UnPredictableCardIDs : null);
 				}
 			}
 			Log(LogLevel.INFO, BlockType.PLAY, "Game", !Logging ? "" : "Starting new game now!");
@@ -884,10 +937,15 @@ namespace SabberStoneCore.Model
 			ApplyStartingMana(Player1, _gameConfig.Player1StartingMana);
 			ApplyExtraOpeningDraws(_gameConfig.Player1ExtraOpeningDraws);
 			ApplyStartingMana(Player2, _gameConfig.Player2StartingMana);
+			if (_gameConfig.RunSetupEntityIdFloor > _idIndex) _idIndex = _gameConfig.RunSetupEntityIdFloor;
 			StartOfGameRules.AddLoadout(Player1, _gameConfig.Player1Loadout, passiveSlots, slottedCards);
             if (slotIds != null || passiveSlots != null)
                 RunDeckRules.InitializeSlots(Player1, slottedCards, _gameConfig.Player1RunLastSlot);
 			StartOfGameRules.AddLoadout(Player2, _gameConfig.Player2Loadout);
+			if (!string.IsNullOrEmpty(_player1PrebuiltStartOfGameCardId))
+				StartOfGameRules.AddLoadout(Player1, new[] { _player1PrebuiltStartOfGameCardId });
+			if (!string.IsNullOrEmpty(_player2PrebuiltStartOfGameCardId))
+				StartOfGameRules.AddLoadout(Player2, new[] { _player2PrebuiltStartOfGameCardId });
 			AddStartingBoard(Player1, _gameConfig.Player1StartingBoard);
 			AddStartingBoard(Player2, _gameConfig.Player2StartingBoard);
 			AddStartingWeapon(Player1, _gameConfig.Player1StartingWeapon);
@@ -982,6 +1040,14 @@ namespace SabberStoneCore.Model
 			}
 		}
 
+		internal bool TryRunScriptDataNum1(Controller controller, string cardId, out int value)
+		{
+			value = 0;
+			if (controller == null || string.IsNullOrEmpty(cardId) || _gameConfig == null) return false;
+			var map = controller.PlayerId == 1 ? _gameConfig.Player1ScriptDataNum1 : _gameConfig.Player2ScriptDataNum1;
+			return map != null && map.TryGetValue(cardId, out value);
+		}
+
 		private static void ActivatePassivePower(Controller player)
 		{
 			var power = player.Hero?.HeroPower;
@@ -1074,7 +1140,7 @@ namespace SabberStoneCore.Model
 					// Mulligan resolves (MainBegin), so the choice never includes them.
 					int slots = p == FirstPlayer ? 3 : 4;
 					var reserved = p.DeckZone.Where(q => q is Spell && q.Card[GameTag.SIDEQUEST] == 0
-						&& (q.Card[GameTag.QUEST] != 0 || q.Card[QuestRules.QuestlineTag] != 0)
+						&& (q.Card[GameTag.QUEST] != 0 || q.Card[QuestRules.QuestlineTag] != 0 || StartOfGameRules.IsGuaranteedOpening(q))
                         && !StartOfGameRules.Excluded(q))
 						.OrderBy(q => q.Card[QuestRules.QuestlineTag] != 0).Take(slots).ToArray();
 					foreach (var quest in reserved) Generic.Draw(p, quest);
@@ -1274,6 +1340,7 @@ namespace SabberStoneCore.Model
 		/// </summary>
 		public void MainStartTriggers()
 		{
+            Actions.FestivalHandRules.RemixStartingHands(this);
             if (!Actions.ObjectiveRules.Start(CurrentPlayer)) return;
 			Actions.HandTimelineRules.ControllerStart(CurrentPlayer);
 			//CurrentPlayer.TurnStart = true;
@@ -1303,7 +1370,12 @@ namespace SabberStoneCore.Model
 		/// decision (PendingStart == 2) is answered.
 		/// </summary>
 		public void FinishMainStartTriggers()
-        {
+		{
+            if (!Actions.StartOfTurnDecisionRules.Run(CurrentPlayer))
+            {
+                if (Resolution.HasSuspendedEffect) this[Objectives.ObjectiveState.PendingStart] = 2;
+                return;
+            }
             if (Actions.LichKingGuessRules.OpenNext(CurrentPlayer))
             {
                 this[Objectives.ObjectiveState.PendingStart] = 2;
@@ -1408,6 +1480,7 @@ namespace SabberStoneCore.Model
 			DeathProcessingAndAuraUpdate();
             Actions.CardStateBoundary.ControllerEnd(CurrentPlayer);
             Actions.AuraSpellRules.ExpireEnd(this);
+            Actions.QuestRules.OnTurnEndAfterEffects(this);
 
 			if (History)
 				PowerHistory.Add(PowerHistoryBuilder.BlockEnd());
@@ -1484,7 +1557,8 @@ namespace SabberStoneCore.Model
 			// that turn.
 			CurrentPlayer.BoardZone.ForEach(m =>
 			{
-				if (m.IsFrozen && m.NumAttacksThisTurn == 0 && (!m.IsExhausted && !CardSets.Client.Sets.Isiset.FreezeGate(m) || OldGodRules.HasAbilities(m) && !m.Untouchable))
+				if (m.IsFrozen && m.NumAttacksThisTurn == 0 && (m.AuraEffects?.SetValue(GameTag.FROZEN) ?? 0) == 0 && (!m.IsExhausted && !CardSets.Client.Sets.Isiset.FreezeGate(m) || OldGodRules.HasAbilities(m) && !m.Untouchable)
+					&& !Actions.CombatRules.IsFreezeLocked(m))
 					m.IsFrozen = false;
 			});
 
@@ -1497,6 +1571,8 @@ namespace SabberStoneCore.Model
 			if (CurrentPlayer.Hero.Weapon != null)
 				CurrentPlayer.Hero.Weapon.IsExhausted = true;
 			CurrentPlayer.SecretZone.ForEach(p => p.IsExhausted = false);
+
+			Actions.FestivalHandRules.SwapRemixedInHand(CurrentPlayer);
 
 			if (History)
 				PowerHistory.Add(PowerHistoryBuilder.BlockEnd());
@@ -1515,6 +1591,7 @@ namespace SabberStoneCore.Model
 
 			// Ordered segments take precedence over the legacy alternating/extra-turn fallback.
             var previous = CurrentPlayer;
+            Actions.FestivalHandRules.SwapHarmonicInHand(previous);
             var scheduled = TurnQueueRules.Take(this,out long turnOperation);
             if (scheduled != null)
             {
@@ -1672,31 +1749,7 @@ namespace SabberStoneCore.Model
 					minion.LastBoardPosition = minion.ZonePosition;
 				var deathCosts = DeadMinions.ToDictionary(m => m.Id, m => m.Cost);
 				foreach (Minion minion in DeadMinions)
-				{
-					Log(LogLevel.INFO, BlockType.PLAY, "Game", !Logging ? "" : $"{minion} is Dead! Graveyard say 'Hello'!");
-					Actions.CorpseRules.RecordDeath(minion);
-					// Death event created
-					Facts.Died(minion, deathCosts[minion.Id]);
-					TriggerManager.OnDeathTrigger(minion);
-					bool reborn = minion[GameTag.REBORN] == 1 && minion[GameTag.HAS_BEEN_REBORN] == 0;
-
-					minion.Zone.Remove(minion);
-
-					if (minion.HasDeathrattle)
-						minion.ActivateTask(PowerActivation.DEATHRATTLE);
-
-					minion.Controller.GraveyardZone.Add(minion);
-					minion.Controller.NumFriendlyMinionsThatDiedThisTurn++;
-					CurrentPlayer.NumMinionsPlayerKilledThisTurn++;
-					NumMinionsKilledThisTurn++;
-					if (reborn)
-						_rebornMinions.Add(minion);
-
-					//minion.Damage = 0;
-					//minion.IsExhausted = false;
-
-					// should remove tags of dead cards for faster cloning
-				}
+					ProcessDeadMinion(minion, deathCosts[minion.Id]);
 
 				if (History)
 					PowerHistory.Add(PowerHistoryBuilder.BlockEnd());
@@ -1707,9 +1760,49 @@ namespace SabberStoneCore.Model
             CheckDeadHeroes();
 		}
 
-		private void ResolveReborns()
+		private void ProcessDeadMinion(Minion minion, int deathCost)
 		{
-			foreach (Minion source in _rebornMinions)
+			Log(LogLevel.INFO, BlockType.PLAY, "Game", !Logging ? "" : $"{minion} is Dead! Graveyard say 'Hello'!");
+			Actions.CorpseRules.RecordDeath(minion);
+			// Death event created
+			Facts.Died(minion, deathCost);
+			TriggerManager.OnDeathTrigger(minion);
+			bool reborn = minion[GameTag.REBORN] == 1 && minion[GameTag.HAS_BEEN_REBORN] == 0;
+
+			minion.Zone.Remove(minion);
+
+			if (Actions.StarshipRules.IsStarshipPiece(minion))
+				Actions.StarshipRules.EnqueuePieceDeath(this, minion);
+
+			if (minion.HasDeathrattle)
+				minion.ActivateTask(PowerActivation.DEATHRATTLE);
+
+			minion.Controller.GraveyardZone.Add(minion);
+			minion.Controller.NumFriendlyMinionsThatDiedThisTurn++;
+			CurrentPlayer.NumMinionsPlayerKilledThisTurn++;
+			NumMinionsKilledThisTurn++;
+			if (reborn)
+				_rebornMinions.Add(minion);
+		}
+
+		private (Minion[] Reborns, Dictionary<int, DarkGifts.Rebirth> DarkGifts) TakePendingReborns()
+		{
+			if (_rebornMinions.Count == 0)
+			{
+				DarkGiftRebirths.Clear();
+				return (Array.Empty<Minion>(), null);
+			}
+			var pending = _rebornMinions.ToArray();
+			_rebornMinions.Clear();
+			var darkGifts = DarkGiftRebirths.Count == 0 ? null : new Dictionary<int, DarkGifts.Rebirth>(DarkGiftRebirths);
+			DarkGiftRebirths.Clear();
+			return (pending, darkGifts);
+		}
+
+		private void ResolveReborns(Minion[] pending, Dictionary<int, DarkGifts.Rebirth> darkGifts)
+		{
+			if (pending.Length == 0) return;
+			foreach (Minion source in pending)
 			{
 				Controller controller = source.Controller;
 				if (controller.BoardZone.IsFull)
@@ -1728,14 +1821,13 @@ namespace SabberStoneCore.Model
 					if (death != null) HeraldRules.PreserveTier(death, minion);
 					else HeraldRules.PreserveTier(source, minion);
 				}
-				if (DarkGiftRebirths.TryGetValue(source.Id, out var gifts))
+				if (darkGifts != null && darkGifts.TryGetValue(source.Id, out var gifts))
                     DarkGifts.RestoreRebirth(minion, gifts, source);
                 else minion.Damage = Math.Max(0, minion.BaseHealth - 1);
 				int position = Math.Min(source.LastBoardPosition, controller.BoardZone.SlotCount);
 				using (Facts.Rebirth(source,minion)) Generic.SummonBlock.Invoke(this, minion, position, source);
+				CardSets.Client.WildEffectHooks.OnRebornSummoned?.Invoke(minion);
 			}
-			_rebornMinions.Clear();
-            DarkGiftRebirths.Clear();
 		}
 
 		/// <summary>
@@ -1757,6 +1849,7 @@ namespace SabberStoneCore.Model
             Actions.DormantRules.CheckConditions(this);
             Actions.CombatRules.RefreshIgnoreTaunt(this);
             Actions.TitanRules.Refresh(this);
+            Actions.StarshipRules.Refresh(this);
             RefreshHistoryDisplays();
         }
 
@@ -1837,6 +1930,7 @@ namespace SabberStoneCore.Model
 				// Each deferred summon runs its own cleanup. An aura change can also leave new deaths.
 				Actions.Generic.ResolveDeferredSummons(this);
 			} while (!CycleBudgetExhausted && HasPendingDeaths());
+			CardSets.Client.WildEffectHooks.OnAuraUpdate?.Invoke(this);
 		}
 
 		private void ResolveDeathPhases()
@@ -1852,6 +1946,8 @@ namespace SabberStoneCore.Model
 						|| aura.Owner == Player1.Hero.Weapon || aura.Owner == Player2.Hero.Weapon).ToArray()
 					: Array.Empty<IAura>();
 				CreateDeaths();
+				// Detach this Death Phase's Reborn and Dark Gift state before Deathrattles can run nested cleanups.
+				var (pendingReborns, pendingDarkGifts) = TakePendingReborns();
 				// Flush only owners that left play; live auras keep their normal update timing.
 				var removedAuras = playAuras.Where(aura => (aura.Owner is Weapon
 					? aura.Owner != aura.Owner.Controller.Hero.Weapon
@@ -1867,7 +1963,7 @@ namespace SabberStoneCore.Model
                     // The shared death-resolution phase always finishes one Deathrattle's queued work before the next
                     // sibling, whichever board clear created the deaths (Poison Seeds and Twisting Nether alike).
                     DrainTasks(true); // Death Resolution Phase
-				ResolveReborns();
+				ResolveReborns(pendingReborns, pendingDarkGifts);
 				// The Death Phase ends: its Deathrattle and Reborn summons resolve before the next Death Creation Step.
 				if (SummonedMinions.Count != 0)
 				{

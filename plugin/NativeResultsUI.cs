@@ -48,15 +48,15 @@ internal static class NativeResultsUI
                     { "pace", profile.GrindTier.Id }, { "text", row.Wins + " / " + row.RequiredWins + " wins" } }));
     }
 
-    internal static bool RoutingReleased => flow.Receipt?.MatchId == NativeUIProbe.RewardProfile?.PendingRewardPresentation?.Id && flow.RoutingReleased;
+    internal static bool RoutingReleased => flow.Receipt?.MatchId == NativeUIProbe.RewardProfile?.PendingRewardPresentationId && flow.RoutingReleased;
     // Boxes run in the finished GAMEPLAY scene; HUB routing remains only a safety net once that scene stops owning the match.
     internal static bool GameplayPresentation => (flow.BoxesInGameplay || flow.KeepsAchievementInGameplay) && ClientBridge.OwnsLocalPostMatch;
     internal static bool PresentsInGameplay => GameplayPresentation && NativeUIProbe.GameplayRewardContextReady
-        && flow.Receipt?.MatchId == NativeUIProbe.RewardProfile?.PendingRewardPresentation?.Id;
-    internal static bool BlocksEscape => tierOnly.BlocksEscape(flow.BlocksEscape && flow.Receipt?.MatchId == NativeUIProbe.RewardProfile?.PendingRewardPresentation?.Id
+        && flow.Receipt?.MatchId == NativeUIProbe.RewardProfile?.PendingRewardPresentationId;
+    internal static bool BlocksEscape => tierOnly.BlocksEscape(flow.BlocksEscape && flow.Receipt?.MatchId == NativeUIProbe.RewardProfile?.PendingRewardPresentationId
         && (ClientBridge.OwnsLocalPostMatch || NativeUIProbe.RewardContextReady));
-    internal static bool CanStart => tierOnly.CanStart(NativeUIProbe.RewardProfile?.PendingRewardPresentation != null);
-    internal static bool CanNavigate(bool home) => tierOnly.CanNavigate(NativeUIProbe.RewardProfile?.PendingRewardPresentation != null, home);
+    internal static bool CanStart => tierOnly.CanStart(NativeUIProbe.RewardProfile?.HasPendingRewardPresentation == true);
+    internal static bool CanNavigate(bool home) => tierOnly.CanNavigate(NativeUIProbe.RewardProfile?.HasPendingRewardPresentation == true, home);
     internal static ILocalTierRewardStep TierRewardStep
     {
         get => flow.TierStep;
@@ -255,8 +255,10 @@ internal static class NativeResultsUI
     private static void EnsureReceipt(bool inHub)
     {
         LocalProfile profile = NativeUIProbe.RewardProfile;
-        LocalMatchRecord match = profile?.PendingRewardPresentation;
-        if (tierOnly.Active || match == null || flow.Receipt?.MatchId == match.Id) return;
+        string pendingId = profile?.PendingRewardPresentationId;
+        if (tierOnly.Active || pendingId == null || flow.Receipt?.MatchId == pendingId) return;
+        LocalMatchRecord match = profile.PendingRewardPresentation;
+        if (match == null) return;
         // A pending receipt without its owned gameplay scene is a restart: it waits for a settled HUB.
         if (!LocalResultsFlow.CanBeginPending(ClientBridge.OwnsLocalPostMatch, inHub)) return;
         string format = CasualRules.IsClassic(match.Mode) ? LocalProfile.ClassicFormat
@@ -404,7 +406,7 @@ internal static class NativeResultsUI
                 if (screenState.CheckTimeout(Time.realtimeSinceStartup, ShowLimit)) Failed(new TimeoutException("Native end-game Show missing."));
             }
             EnsureReceipt(hub);
-            tierOnly.Update(!hub || NativeUIProbe.RewardProfile?.PendingRewardPresentation != null
+            tierOnly.Update(!hub || NativeUIProbe.RewardProfile?.HasPendingRewardPresentation == true
                 || Active || NativeRewardUI.Active || ClientBridge.OwnsLocalPostMatch,
                 NativeUIProbe.RewardProfile?.PackRevealPending == true, flow.TierStep, NativeRewardUI.ShowTierFallback);
             flow.Update();

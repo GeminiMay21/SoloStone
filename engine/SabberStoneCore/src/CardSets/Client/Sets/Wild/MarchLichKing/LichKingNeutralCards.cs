@@ -64,12 +64,13 @@ namespace SabberStoneCore.CardSets.Client.Sets.Wild
    R(r,84765,"RLK_926",card=>Triggered(card,TriggerType.TURN_END,TriggerSource.FRIENDLY,Dmg(2,EntityType.HERO)));
    R(r,85597,"RLK_950",card=>{Target(card,true,true,enemy:true);Power(card,new CustomTask((g,c,s,t,k)=>{if(!Alive(t as Minion))return;var outgoing=(Minion)t;var incoming=Pick(g,outgoing.Controller.DeckZone.OfType<Minion>());if(incoming!=null)SwapRules.ExchangeBoardAndDeck(outgoing,incoming,s);}));});
    R(r,85604,"RLK_951",card=>{Target(card,true,true,enemy:true);card.PoweredUpWhen(ManathirstRules.Active);Power(card,new CustomTask((g,c,s,t,k)=>{if(!Alive(t as Minion))return;if(ManathirstRules.Active((IPlayable)s))new SilenceTask(EntityType.TARGET).Process(g,c,s,t,k);ComplexTask.Freeze(EntityType.TARGET).Process(g,c,s,t,k);}));});
-   R(r,85621,"RLK_952",card=>card.Power=new Power{Trigger=new Trigger(TriggerType.PREDAMAGE){TriggerSource=TriggerSource.OP_MINIONS,FastExecution=true,SingleTask=new CustomTask((g,c,s,t,k)=>{if(Alive(s as Minion)&&g.CurrentPlayer==c&&g.CurrentEventData?.EventNumber>0)g.CurrentEventData.EventNumber=DamageArithmetic.Double(g.CurrentEventData.EventNumber,1);})}});
+   // Doubling is handled by SpellDamageRules.CountEnchanters (snapshotted per simultaneous wave).
+   R(r,85621,"RLK_952",card=>card.Tags[SpellDamageRules.DoubleEnemyMinionDamage]=1);
    R(r,85640,"RLK_955",card=>{card.PoweredUpWhen(ManathirstRules.Active);ManathirstRules.Declare(card,Grant("RLK_955e",EntityType.SOURCE));});
    R(r,85642,"RLK_955e",card=>Enchant(card,Effects.Attack_N(2),Effects.Health_N(2)));
    R(r,85651,"RLK_957",card=>Death(card,new CustomTask((g,c,s,t,k)=>{var ally=Pick(g,c.BoardZone.Interactable.Where(m=>Alive(m)&&m.Card.IsRace(Race.UNDEAD)));if(ally!=null)Buff(g,s,ally,"RLK_957e");})));
    R(r,86558,"RLK_957e",card=>Enchant(card,Effects.Attack_N(2),Effects.Health_N(1)));
-   R(r,87301,"RLK_970",card=>Triggered(card,TriggerType.PLAY_MINION,TriggerSource.MINIONS_EXCEPT_SELF,new CustomTask((g,c,s,t,k)=>{var played=t as Minion??g.CurrentEventData?.EventSource as Minion;if(Alive(played))Buff(g,s,played,"RLK_970e");})));
+   R(r,87301,"RLK_970",card=>Triggered(card,TriggerType.PLAY_MINION,TriggerSource.MINIONS,new CustomTask((g,c,s,t,k)=>{var played=t as Minion??g.CurrentEventData?.EventSource as Minion;if(played?.Id!=s.Id&&Alive(played))Buff(g,s,played,"RLK_970e");})));
    R(r,87302,"RLK_970e",card=>card.Power=new Power{Enchant=new Enchant(Effects.Attack_N(1),Effects.Health_N(1)),DeathrattleTask=new SummonTask("RLK_970t")});
    R(r,87303,"RLK_970t");
    R(r,90325,"NX2_032",card=>Death(card,new CustomTask((g,c,s,t,k)=>{int amount=c.RemainingMana;if(amount<=0)return;Generic.SpendMana(c,(IPlayable)s,amount);if(!c.BoardZone.IsFull)new SummonTask("RLK_018t",Math.Min(amount,c.BoardZone.FreeSpace)).Process(g,c,s,t,k);})));

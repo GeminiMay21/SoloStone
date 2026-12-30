@@ -665,6 +665,70 @@ foreach (string key in testPriority.Except(NativeUIProjection.ProjectedLoanerKey
         && !NativeUIProjection.ShowDeckBoxDeleteButton(true, true, id, true),
         "absent test loaner keeps lock and delete policy: " + key);
 }
+// The shop's kit badge asks this for every deck in the tray on every frame, and a personal deck matches no loaner. Walking the loaner
+// list each time would take most of the frame with 143 decks.
+long[] trayIds = Enumerable.Range(0, 143).Select(i => NativeUIProjection.FirstAllocatedPersonalDeckId + i).ToArray();
+bool personalIsLoaner = NativeUIProjection.IsLoanerId(trayIds[0]); // The first call may build the lookup.
+long trayBytes = GC.GetAllocatedBytesForCurrentThread();
+foreach (long id in trayIds) personalIsLoaner |= NativeUIProjection.IsLoanerId(id);
+trayBytes = GC.GetAllocatedBytesForCurrentThread() - trayBytes;
+Check(!personalIsLoaner && trayBytes == 0, "telling 143 personal decks from loaners allocates nothing: " + trayBytes + " bytes");
+// Same zero-allocation guarantee for IsExactLoaner and HideableLoanerKey on personal decks and cached loaners.
+var sampleLoaner = LocalDecks.Get("mage");
+long sampleLoanerId = NativeUIProjection.DeckId("mage");
+string[] sampleLoanerCards = sampleLoaner.CardIds.ToArray();
+bool exactWarm = NativeUIProjection.IsExactLoaner(trayIds[0], sampleLoaner.Hero, sampleLoanerCards)
+    || NativeUIProjection.IsExactLoaner(sampleLoanerId, sampleLoaner.Hero, sampleLoanerCards);
+string hideableSampleId = LocalDecks.PlayerCoreStarterDecks[0].Id;
+long hideableNativeId = NativeUIProjection.DeckId(hideableSampleId);
+string? hideWarm = NativeUIProjection.HideableLoanerKey(trayIds[0]) ?? NativeUIProjection.HideableLoanerKey(hideableNativeId);
+long exactPersonalBytes = GC.GetAllocatedBytesForCurrentThread();
+bool exactPersonalAny = false;
+foreach (long id in trayIds) exactPersonalAny |= NativeUIProjection.IsExactLoaner(id, sampleLoaner.Hero, sampleLoanerCards);
+exactPersonalBytes = GC.GetAllocatedBytesForCurrentThread() - exactPersonalBytes;
+Check(exactWarm && !exactPersonalAny && exactPersonalBytes == 0,
+    "IsExactLoaner rejects 143 personal decks with zero allocations: " + exactPersonalBytes + " bytes");
+long exactLoanerBytes = GC.GetAllocatedBytesForCurrentThread();
+bool exactLoanerOk = NativeUIProjection.IsExactLoaner(sampleLoanerId, sampleLoaner.Hero, sampleLoanerCards);
+exactLoanerBytes = GC.GetAllocatedBytesForCurrentThread() - exactLoanerBytes;
+Check(exactLoanerOk && exactLoanerBytes == 0,
+    "IsExactLoaner matches a cached loaner with zero allocations: " + exactLoanerBytes + " bytes");
+long hidePersonalBytes = GC.GetAllocatedBytesForCurrentThread();
+string? hidePersonalAny = null;
+foreach (long id in trayIds) hidePersonalAny ??= NativeUIProjection.HideableLoanerKey(id);
+hidePersonalBytes = GC.GetAllocatedBytesForCurrentThread() - hidePersonalBytes;
+Check(hidePersonalAny == null && hidePersonalBytes == 0 && hideWarm == hideableSampleId && NativeUIProjection.HideableLoanerKey(sampleLoanerId) == null,
+    "HideableLoanerKey rejects 143 personal decks with zero allocations: " + hidePersonalBytes + " bytes");
+foreach (string coreId in LocalDecks.PlayerCoreStarterDecks.Select(d => d.Id))
+    Check(NativeUIProjection.HideableLoanerKey(NativeUIProjection.DeckId(coreId)) == coreId,
+        "HideableLoanerKey maps core starter: " + coreId);
+// DeckStatsText.Shade out-parameter overload matches the array overload and allocates nothing.
+DeckStatsText.Shade(1, 2, out float wr, out float wg, out float wb);
+long shadeBytes = GC.GetAllocatedBytesForCurrentThread();
+DeckStatsText.Shade(3, 5, out float tr, out float tg, out float tb);
+shadeBytes = GC.GetAllocatedBytesForCurrentThread() - shadeBytes;
+Check(shadeBytes == 0, "DeckStatsText.Shade out overload allocates nothing: " + shadeBytes + " bytes");
+foreach (var (w, g) in new[] { (0, 0), (0, 5), (1, 4), (5, 10), (7, 10), (10, 10) })
+{
+    float[] expected = DeckStatsText.Shade(w, g);
+    DeckStatsText.Shade(w, g, out float r, out float gr, out float b);
+    Check(r == expected[0] && gr == expected[1] && b == expected[2],
+        $"DeckStatsText.Shade out overload matches array overload for {w}/{g}");
+}
+// Fast-path Tourist rule checks agree on known cards and limit enforcement.
+if (LocalDecks.TryGetCard("VAC_957", out _) && LocalDecks.TryGetCard("VAC_424", out _) && LocalDecks.TryGetCard("VAC_558", out _))
+{
+    Check(LocalDecks.AllowsNativeCollectionCard("HERO_09", new[] { "VAC_957" }, "VAC_957", 1905, new[] { 6 }, 1, allowOffClassTouristForFilter: false),
+        "AllowsNativeCollectionCard keeps own-class Tourist");
+    Check(LocalDecks.AllowsNativeCollectionCard("HERO_08", new[] { "VAC_424" }, "VAC_558", 1905, new[] { 5 }, 0, allowOffClassTouristForFilter: false),
+        "AllowsNativeCollectionCard unlocks Set 1905 visited-class card via main-deck Tourist");
+    Check(!LocalDecks.AllowsNativeCollectionCard("HERO_08", Array.Empty<string>(), "VAC_558", 1905, new[] { 5 }, 0, allowOffClassTouristForFilter: false),
+        "AllowsNativeCollectionCard blocks off-class Set 1905 card without Tourist");
+    Check(LocalDecks.ExceedsNativeTouristLimit(new[] { "VAC_424" }, "VAC_957", 1)
+        && !LocalDecks.ExceedsNativeTouristLimit(Array.Empty<string>(), "VAC_957", 1)
+        && !LocalDecks.ExceedsNativeTouristLimit(new[] { "VAC_424" }, "VAC_558", 0),
+        "ExceedsNativeTouristLimit enforces one-Tourist cap without rejecting non-Tourists");
+}
 string capacityRoot = Path.Combine(Path.GetTempPath(), "native-capacity-" + Guid.NewGuid());
 Directory.CreateDirectory(capacityRoot);
 try
@@ -939,6 +1003,46 @@ foreach (string quarantinedId in new[] { "EX1_577", "EX1_614", "EX1_614t", "EX1_
     Check(!(bool)Call("TryResolveVisibleEngineEntity",quarantinedResolve) && engineLookups == 0,
         "quarantined native identity skips before engine lookup: " + quarantinedId);
 }
+// EX1_323 projects legacy 9-mana 3/15 minion identity in collection/crafting/pack UI while CORE_EX1_323 stays the Core Hero.
+Check(NativeUIProjection.LegacyPresentationId("EX1_323") == "VAN_EX1_323"
+    && NativeUIProjection.LegacyPresentationId("CORE_EX1_323") == "CORE_EX1_323", "EX1_323 legacy presentation mapping");
+Check(NativeUIProjection.PackPresentationId(FairPackRules.Wild, "EX1_323") == "VAN_EX1_323"
+    && NativeUIProjection.ReceiptCardIdFromPresentation(FairPackRules.Wild, "VAN_EX1_323") == "EX1_323"
+    && NativeUIProjection.PackPresentationId(FairPackRules.Classic, "VAN_EX1_323") == "VAN_EX1_323"
+    && NativeUIProjection.ReceiptCardIdFromPresentation(FairPackRules.Classic, "VAN_EX1_323") == "VAN_EX1_323",
+    "EX1_323 pack reveal round-trip isolates Wild from Classic");
+// Wild and Classic mass-open batches (2 packs = 10 cards) validate normalized presentation IDs against committed receipts.
+var wildCommitted = new[] { "EX1_323", "EX1_131", "EX1_134", "EX1_145", "EX1_180", "EX1_323:1", "EX1_181", "EX1_182", "EX1_185", "EX1_188" };
+var wildPresented = wildCommitted.Select(k => LocalPackCard.FromKey(k))
+    .Select(c => (NativeUIProjection.PackPresentationId(FairPackRules.Wild, c.Id), c.Premium)).ToArray();
+Check(wildPresented[0].Item1 == "VAN_EX1_323" && wildPresented[5].Item1 == "VAN_EX1_323"
+    && NativeUIProjection.NormalizedBatchReceipt(FairPackRules.Wild, wildPresented, 2).SequenceEqual(wildCommitted),
+    "Wild mass-open FeedMassBooster normalizes VAN_EX1_323 back to EX1_323");
+var wildPage = wildPresented.Take(5).Select(p => LocalPackCard.ReceiptKey(NativeUIProjection.ReceiptCardIdFromPresentation(FairPackRules.Wild, p.Item1), p.Premium)).ToArray();
+Check(NativeUIProjection.ReceiptMatchesActors(wildCommitted.Take(5).ToArray(), wildPage),
+    "Wild pack actor diagnostic matches normalized EX1_323 receipt");
+var classicCommitted = new[] { "VAN_EX1_323", "CS2_182", "CS2_182", "CS2_182", "CS2_182", "VAN_EX1_323:1", "CS2_182", "CS2_182", "CS2_182", "CS2_182" };
+var classicPresented = classicCommitted.Select(k => LocalPackCard.FromKey(k))
+    .Select(c => (NativeUIProjection.PackPresentationId(FairPackRules.Classic, c.Id), c.Premium)).ToArray();
+var classicNormalized = classicPresented.Select(p => LocalPackCard.ReceiptKey(
+    NativeUIProjection.ReceiptCardIdFromPresentation(FairPackRules.Classic, p.Item1), p.Premium)).ToArray();
+Check(classicPresented[0].Item1 == "VAN_EX1_323" && classicNormalized.SequenceEqual(classicCommitted)
+    && (!LocalProfile.KnownLedgerCard("VAN_EX1_323")
+        || NativeUIProjection.NormalizedBatchReceipt(FairPackRules.Classic, classicPresented, 2).SequenceEqual(classicCommitted)),
+    "Classic mass-open FeedMassBooster preserves VAN_EX1_323 without rewriting to EX1_323");
+Definition(true, true, true, "EX1_323", (int)SabberStoneCore.Enums.GameTag.CARDTYPE, true, (int)SabberStoneCore.Enums.CardType.MINION);
+Definition(true, true, true, "EX1_323", (int)SabberStoneCore.Enums.GameTag.COST, true, 9);
+Definition(true, true, true, "EX1_323", (int)SabberStoneCore.Enums.GameTag.ATK, true, 3);
+Definition(true, true, true, "EX1_323", (int)SabberStoneCore.Enums.GameTag.HEALTH, true, 15);
+Definition(true, true, true, "EX1_323", (int)SabberStoneCore.Enums.GameTag.ARMOR, true, 0);
+Dbf(true, "EX1_323", (int)SabberStoneCore.Enums.GameTag.CARDTYPE, true, (int)SabberStoneCore.Enums.CardType.MINION);
+Dbf(true, "EX1_323", (int)SabberStoneCore.Enums.GameTag.ARMOR, true, 0);
+Check(NativeUIProjection.TryGetLegacyDisplayText(true, "EX1_323", s => s, out string jaraxxusText)
+    && jaraxxusText == SabberStoneCore.Model.Cards.FromId("EX1_323").Text, "EX1_323 keeps legacy minion text");
+Definition(true, true, true, "CORE_EX1_323", (int)SabberStoneCore.Enums.GameTag.CARDTYPE, true, (int)SabberStoneCore.Enums.CardType.HERO);
+Definition(true, true, true, "CORE_EX1_323", (int)SabberStoneCore.Enums.GameTag.COST, true, 8);
+Check(!NativeUIProjection.TryGetLegacyDisplayText(true, "CORE_EX1_323", s => s, out _),
+    "CORE_EX1_323 keeps Core Hero presentation");
 object[] publicResolve = { "CS2_088", 83, lookup, transportIdentity, null };
 Check(!(bool)Call("TryResolveVisibleEngineEntity",publicResolve) && engineLookups == 1,
     "known public identity performs shared-ID engine lookup");

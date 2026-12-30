@@ -237,7 +237,16 @@ namespace SoloStone
                         var outcome=Health.Classify(false,timedOut,timedOut?null:exitCode);
                         bool repairRules=false;
                         string stop=LaunchStop.Message(timedOut,exitCode,code=>ExitMessage(code,reports,run,record,isolated,()=>repairRules=true));
+                        if(stop==LaunchStop.NoConfirmMessage)
+                            InstallerLog.Write(record.Root,LoaderHygiene.FormatNoConfirmDiagnostics(record.Client,started,record.Payload?.Files?.Keys));
                         stop+=" Last stage: "+StartupStage.Last(reports,run)+".";
+                        if(!timedOut && exitCode==0) {
+                            string upgradeHint=engine.UnconfirmedUpgradeMessage(reports,run,record.Client,started);
+                            if(upgradeHint!=null) {
+                                InstallerLog.Write(record.Root,upgradeHint);
+                                stop+=" "+upgradeHint;
+                            }
+                        }
                         if((timedOut || exitCode==0 || exitCode==Health.ExitStartupError) && record.ClientVersion=="37.0.0")
                             stop+=" If this repeats, check for a newer Hearthstone build in Battle.net before updating your client copy.";
                         if (sandbox == null && isolated) WindowsSandbox.Recover(record.Root);
@@ -337,6 +346,7 @@ namespace SoloStone
         }
         public void HandOffSwap(string stagedApp,string version,string source=null,bool acceptWarning=false) => HandOff(Path.Combine(stagedApp,"SoloStone.exe"),"finish-swap",version,source,source!=null && acceptWarning);
         public void HandOffUndo(string helperFolder) => HandOff(Path.Combine(helperFolder,"SoloStone.exe"),"finish-undo",null);
+        public void HandOffReturnToStable(string helperFolder,string version) => HandOff(Path.Combine(helperFolder,"SoloStone.exe"),"finish-return-stable",version);
         public Verdict CheckStaged(string stagedApp,string root,string source=null,bool prepared=false) {
             var start=new ProcessStartInfo(Path.Combine(stagedApp,"SoloStone.exe"),"check-client --root "+FirewallPlan.Quote(root)+" --json"+(source==null?"":" --source "+FirewallPlan.Quote(source))+(prepared?" --prepared":"")) {
                 UseShellExecute=false, CreateNoWindow=true, RedirectStandardOutput=true, RedirectStandardError=true, WorkingDirectory=stagedApp };

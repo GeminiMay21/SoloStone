@@ -53,6 +53,7 @@ internal static class NativeClientApi
 
     private static readonly Lazy<MethodInfo> add = new Lazy<MethodInfo>(() =>
         ResolveVariant(typeof(CollectionDeck), "AddCard", Flag, 2, Text, Premium, Flag, typeof(EntityDef), typeof(DeckRule.RuleType[])));
+    internal static MethodInfo AddCardMethod => add.Value;
     private static readonly Lazy<MethodInfo> insert = new Lazy<MethodInfo>(() =>
         ResolveVariant(typeof(CollectionDeck), "InsertSlotWithCard", typeof(CollectionDeckSlot), 2, Text, Premium, Flag, Number));
     private static readonly Lazy<MethodInfo> addAsOwned = new Lazy<MethodInfo>(() =>
@@ -60,6 +61,16 @@ internal static class NativeClientApi
     private static readonly Lazy<MethodInfo> canAddCard = new Lazy<MethodInfo>(() =>
         ResolveVariant(typeof(CollectionDeck), "CanAddCard", Flag, 2, typeof(EntityDef), Premium, typeof(DeckRule.RuleType[])));
     internal static MethodInfo CanAddCardMethod => canAddCard.Value;
+    private static readonly Lazy<MethodInfo> rulesetCanAddSingle = new Lazy<MethodInfo>(() =>
+        ResolveVariant(typeof(DeckRuleset), nameof(DeckRuleset.CanAddToDeck), Flag, 2,
+            typeof(EntityDef), Premium, typeof(CollectionDeck),
+            typeof(RuleInvalidReason).MakeByRefType(), typeof(DeckRule).MakeByRefType(), typeof(DeckRule.RuleType[])));
+    internal static MethodInfo RulesetCanAddSingleMethod => rulesetCanAddSingle.Value;
+    private static readonly Lazy<MethodInfo> rulesetCanAddList = new Lazy<MethodInfo>(() =>
+        ResolveVariant(typeof(DeckRuleset), nameof(DeckRuleset.CanAddToDeck), Flag, 2,
+            typeof(EntityDef), Premium, typeof(CollectionDeck),
+            typeof(List<RuleInvalidReason>).MakeByRefType(), typeof(List<DeckRule>).MakeByRefType(), typeof(DeckRule.RuleType[])));
+    internal static MethodInfo RulesetCanAddListMethod => rulesetCanAddList.Value;
     private static readonly Lazy<MethodInfo> copies = new Lazy<MethodInfo>(() =>
         ResolveVariant(typeof(CollectionManager), "GetNumCopiesInCollection", Number, 2, Text, Premium));
     private static readonly Lazy<MethodInfo> trials = new Lazy<MethodInfo>(() =>
@@ -113,6 +124,7 @@ internal static class NativeClientApi
 
     internal static MethodInfo CraftPriceMethod => price.Value;
     internal static MethodInfo CanCraftMethod => craft.Value;
+    internal static MethodInfo CanUpgradeMethod => upgrade.Value;
     internal static MethodInfo CraftEventMethod => craftEvent.Value;
 
     internal static bool ShownCard(this CraftingManager manager, out EntityDef entity, out TAG_PREMIUM premium)
@@ -139,16 +151,32 @@ internal static class NativeClientApi
         ResolveVariant(typeof(RewardUtils), "InitializeRewardItemDataModel", Flag, 3,
         typeof(RewardItemDataModel), typeof(TAG_RARITY), Premium, Text.MakeByRefType()));
     private static readonly Lazy<ConstructorInfo> cardReward = new Lazy<ConstructorInfo>(() =>
-        FindCardRewardConstructor(new[] { Text, Premium, Number, Flag, Number }) ??
-        FindCardRewardConstructor(new[] { Text, Premium, Number, Flag }) ??
+        FindConstructor(typeof(CardRewardData), new[] { Text, Premium, Number, Flag, Number }) ??
+        FindConstructor(typeof(CardRewardData), new[] { Text, Premium, Number, Flag }) ??
         throw new MissingMethodException(typeof(CardRewardData).FullName, ".ctor"));
 
-    private static ConstructorInfo FindCardRewardConstructor(Type[] parameters)
+    private static readonly Lazy<ConstructorInfo> cardWithPremiumStatus = new Lazy<ConstructorInfo>(() =>
+        FindConstructor(typeof(CardWithPremiumStatus), new[] { typeof(long), Premium, Number }) ??
+        FindConstructor(typeof(CardWithPremiumStatus), new[] { typeof(long), Premium }) ??
+        throw new MissingMethodException(typeof(CardWithPremiumStatus).FullName, ".ctor"));
+
+    private static readonly Lazy<MethodInfo> cardWithPremiumId = new Lazy<MethodInfo>(() =>
+        Find(typeof(CardWithPremiumStatus), "get_cardId", typeof(long), Type.EmptyTypes) ??
+        Require(typeof(CardWithPremiumStatus), "get_cardId", Number, Type.EmptyTypes));
+
+    private static ConstructorInfo FindConstructor(Type type, Type[] parameters)
     {
-        var ctor = typeof(CardRewardData).GetConstructor(Declared, null, parameters, null);
+        var ctor = type.GetConstructor(Declared, null, parameters, null);
         return ctor != null && ctor.GetMethodBody() != null
             && ctor.GetParameters().Select(parameter => parameter.ParameterType).SequenceEqual(parameters) ? ctor : null;
     }
+
+    internal static CardWithPremiumStatus CardWithPremium(long dbfId, TAG_PREMIUM premium) =>
+        (CardWithPremiumStatus)cardWithPremiumStatus.Value.Invoke(cardWithPremiumStatus.Value.GetParameters().Length == 3
+            ? new object[] { dbfId, premium, 0 } : new object[] { dbfId, premium });
+
+    internal static long CardWithPremiumId(CardWithPremiumStatus item) =>
+        Convert.ToInt64(cardWithPremiumId.Value.Invoke(item, null));
 
     // The standard GOLD initializer refuses while virtual currency is off outside the shop.
     internal static RewardItemDataModel CurrencyReward(RewardItemType type, int quantity) =>

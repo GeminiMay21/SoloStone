@@ -27,6 +27,7 @@ internal static partial class PoweredUpGlowTests
             AssembledNamesItsHalf(opponent);
             PackMentalityNamesItsDonor(opponent);
             DevouredSoulNamesTheDeadMinion(opponent);
+            ShadestoneSkulkerNamesItsWeapon(opponent);
             LichKingReferenceHostsNameTheirEntity(opponent);
         }
         HiddenDonorIsNeverNamed();
@@ -357,6 +358,19 @@ internal static partial class PoweredUpGlowTests
         }
     }
 
+    private static void ShadestoneSkulkerNamesItsWeapon(bool opponent)
+    {
+        string who = opponent ? "opposing " : "";
+        var f = EntityReferenceFixture(opponent, out var owner); var g = f.Game;
+        var weapon = Generic.DrawCard(owner, Cards.FromId("CS2_106")); f.Flush();
+        Check(g.Process(PlayCardTask.Any(owner, weapon)), who + "weapon play"); f.Flush();
+        var skulker = Generic.DrawCard(owner, Cards.FromId("DEEP_012")); f.Flush();
+        Check(g.Process(PlayCardTask.Minion(owner, (Minion)skulker)), who + "Shadestone Skulker play"); f.Flush();
+        var grant = skulker.AppliedEnchantments.Single(e => e.Card.Id == "DEEP_012e");
+        Check(grant[PayloadRules.ReferenceEntity] == weapon.Id, who + "Shadestone Skulker references the borrowed weapon");
+        AssertNamesCard(f, grant, "CS2_106", who + "Shadestone Skulker", weapon.Id);
+    }
+
     private static void LichKingReferenceHostsNameTheirEntity(bool opponent)
     {
         var f = EntityReferenceFixture(opponent, out var owner);
@@ -383,7 +397,7 @@ internal static partial class PoweredUpGlowTests
         var covered = new HashSet<string>(StringComparer.Ordinal) {
             "DAL_431t", "MEND_046t", "TIME_704t", "BE_055t", "EDR_454t", "CATA_563e2", "CATA_897e3", "EDR_494e", "EDR_259e1", "TLC_841e", "DALA_BOSS_59t3", // EntityReferenceText
             "CATA_567e", "EDR_491e", "BE_731e", "BE_044e", "GIL_614e2", "ICC_314t1e", "ULD_163e", "ULD_286t",
-            "TTN_717t2", "TTN_717t3", "RLK_538e", "RLK_540e" };
+            "TTN_717t2", "TTN_717t3", "DEEP_012e", "RLK_538e", "RLK_540e" };
         var declared = PayloadRules.EntityReferenceCardIds.ToArray();
         var missing = declared.Where(id => !covered.Contains(id)).ToArray();
         Check(missing.Length == 0, "declared reference hosts without a native scenario: " + string.Join(" ", missing));

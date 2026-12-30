@@ -26,6 +26,7 @@ internal static class NativePackFlip
     private static bool disabled, placed, phoneFailureLogged;
     private static int placedWidth, placedHeight;
     private static string logged = "", clearanceWarning = "";
+    private static readonly Dictionary<int, Camera> frameCameras = new Dictionary<int, Camera>();
 
     internal static UIBButton Button => button != null && button.gameObject.activeInHierarchy ? button : null;
 
@@ -46,6 +47,7 @@ internal static class NativePackFlip
 
     private static void Tick(PackOpeningDirector reveal)
     {
+        frameCameras.Clear();
         PackOpening pack = reveal != null && !reveal.IsMassPackOpening() ? PackOpening.Get() : null;
         director = pack != null ? reveal : null;
         Read(director);
@@ -95,7 +97,7 @@ internal static class NativePackFlip
         cards = list.Cast<PackOpeningCard>().Where(card => card != null && card.gameObject.activeInHierarchy).ToArray();
         foreach (var card in cards)
         {
-            Camera view = NativeUiTree.CameraOf(card.gameObject);
+            Camera view = NativeUiTree.ProjectionCamera(card.gameObject, frameCameras);
             float x = view != null ? view.WorldToScreenPoint(card.transform.position).x : card.transform.position.x;
             states.Add(new PackFlipCard(card.IsReady() && card.IsRevealEnabled() && card.IsInputEnabled(), card.IsRevealed(), x));
         }
@@ -255,11 +257,10 @@ internal static class NativePackFlip
             }
         }
         if (boxes.Count == 0) return null;
-        var cameras = new Dictionary<int, Camera>();
         float left = float.MaxValue, bottom = float.MaxValue, right = float.MinValue, top = float.MinValue;
         foreach (var box in boxes)
         {
-            Camera camera = NativeUiTree.ProjectionCamera(box.Key, cameras);
+            Camera camera = NativeUiTree.ProjectionCamera(box.Key, frameCameras);
             if (camera == null) return null;
             var pass = NativeUiTree.PhoneRenderPassOf(box.Key);
             Bounds bounds = box.Value;
@@ -287,5 +288,6 @@ internal static class NativePackFlip
     {
         try { if (button != null) UnityEngine.Object.Destroy(button.gameObject); } catch { }
         button = null; host = null; clearanceWarning = "";
+        frameCameras.Clear();
     }
 }

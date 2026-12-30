@@ -4,6 +4,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Text;
 
 internal enum PackCompletionDisposition { Passthrough, Ignore, Fail, Complete }
@@ -21,15 +22,19 @@ internal static class NativeUIProjection
     internal static string FavoriteHero(LocalProfile profile, string baseHero) => profile?.FavoriteHero(baseHero) ?? baseHero;
 
     // Native shows the golden hero when the vanilla hero is chosen and a golden copy is owned
-    // (CollectionManager.GetHeroPremium); alternate skins have no premium version. Matches use the same helper.
+    // (CollectionManager.GetHeroPremium), or for owned 1,000-win ("Honored") portraits; other skins have no premium.
     internal static int FavoritePremium(LocalProfile profile, string baseHero, string heroCardId) =>
         profile?.HeroPremium(baseHero, heroCardId) ?? 0;
 
     // Native total per card across versions. Profile checks that were Normal-only compare against this when
     // the question is "owned at all" and against OwnedCount(id, premium) when it is per version.
-    internal static Dictionary<string, int> TotalOwned(LocalProfile profile) => profile.OwnedCards
-        .GroupBy(card => card.Id, StringComparer.Ordinal)
-        .ToDictionary(group => group.Key, group => group.Sum(card => card.Count), StringComparer.Ordinal);
+    internal static Dictionary<string, int> TotalOwned(LocalProfile profile)
+    {
+        var snapshot = profile.TotalOwnedSnapshot();
+        var copy = new Dictionary<string, int>(snapshot.Count, StringComparer.Ordinal);
+        foreach (var pair in snapshot) copy[pair.Key] = pair.Value;
+        return copy;
+    }
 
     // Native collection rows: every owned (card, version) plus one Normal copy of each cosmetic hero.
     internal static IEnumerable<LocalCardCount> CollectionStacks(LocalProfile profile) => profile.OwnedCards
@@ -64,8 +69,8 @@ internal static class NativeUIProjection
         profile.SetCardBackFavorite(id, favorite);
     }
 
-    // Only the vanilla hero has a premium version, and only an owned one can be chosen. The profile stores the
-    // hero card; FavoritePremium derives the version back from ownership, as native GetHeroPremium does.
+    // Only the vanilla hero and owned 1,000-win ("Honored") portraits have a golden version.
+    // FavoritePremium derives the version back from ownership, as native GetHeroPremium does.
     internal static void SelectHeroVersion(LocalProfile profile, string heroClass, string id, bool favorite, int premium)
     {
         ValidateHeroVersion(profile, heroClass, id, premium);
@@ -82,7 +87,7 @@ internal static class NativeUIProjection
 
     private static void ValidateHeroVersion(LocalProfile profile, string heroClass, string id, int premium)
     {
-        if (premium != 0 && (premium != 1 || id != heroClass || profile.OwnedCount(id, 1) == 0))
+        if (premium != 0 && (premium != 1 || profile.HeroPremium(heroClass, id) == 0))
             throw new InvalidOperationException("Hero version is not owned for this class.");
     }
 
@@ -206,9 +211,15 @@ internal static class NativeUIProjection
     internal static bool ForcesTestPlayability(bool active, string cardId) =>
         active && cardId != null && (testStandardIds.Value.Contains(cardId) || LocalDecks.IsLegalDeckbuildingCard(cardId));
 
-    // Legacy and admitted Wild expansions need no server launch event. Ownership and format rules still apply.
+    // Legacy and admitted Wild expansions (plus virtual sideboard modules of admitted Wild owners, e.g. Zilliax)
+    // need no server launch event. Ownership and format rules still apply.
     internal static bool ForcesWildPlayability(bool active, string cardId) =>
-        active && LocalDecks.IsWildCollectionCard(cardId);
+        active && (LocalDecks.IsWildCollectionCard(cardId) || LocalDecks.IsAdmittedWildVirtualSideboardCard(cardId));
+
+    // Native DeckRule_IsInFormat validates sideboard slots (including ZilliaxSideboardDeck's non-collectible modules)
+    // through GameUtils.IsCardValidForFormat(FT_WILD, def). Keep LocalDecks.IsLegalWildCard collectible-only for main decks.
+    internal static bool NativeCardValidForWild(string cardId) =>
+        LocalDecks.IsLegalWildCard(cardId) || LocalDecks.IsAdmittedWildVirtualSideboardCard(cardId);
 
     // A deck's hero card goes through the same event check when its deck box is opened or picked. The client ties
     // Illidan (HERO_10) to the "bt_gameplay" event, which is never active offline, so Demon Hunter decks showed
@@ -274,6 +285,35 @@ internal static class NativeUIProjection
     }
     internal const long LegacyPersonalDeckId = 910000001L;
     internal const long FirstAllocatedPersonalDeckId = 910000010L;
+    private const long FirstClassicStarterId = 900000251L;
+    // The IDs of DeckKeys never change. The Classic starters depend on the client, so IsLoanerId reads their live count.
+    private static readonly Lazy<HashSet<long>> FixedLoanerIds = new Lazy<HashSet<long>>(() => new HashSet<long>(DeckKeys.Skip(1).Select(DeckId)));
+    private static readonly Lazy<Dictionary<long, string>> FixedLoanerKeysById = new Lazy<Dictionary<long, string>>(() =>
+    {
+        var map = new Dictionary<long, string>();
+        for (int i = 1; i < DeckKeys.Length; i++)
+        {
+            string key = DeckKeys[i];
+            map[DeckId(key)] = key;
+        }
+        return map;
+    });
+    private static readonly Lazy<Dictionary<long, string>> HideableCoreStarterKeysById = new Lazy<Dictionary<long, string>>(() =>
+    {
+        var map = new Dictionary<long, string>();
+        foreach (var deck in LocalDecks.PlayerCoreStarterDecks)
+            map[DeckId(deck.Id)] = deck.Id;
+        return map;
+    });
+    private sealed class LoanerCardCounts
+    {
+        internal readonly Dictionary<string, int> Counts = new Dictionary<string, int>(StringComparer.Ordinal);
+        internal int NullCount;
+        internal int Total;
+    }
+    private static readonly ConditionalWeakTable<LocalDeck, LoanerCardCounts> ExactLoanerCounts = new ConditionalWeakTable<LocalDeck, LoanerCardCounts>();
+    private static readonly ConditionalWeakTable<LocalDeck, LoanerCardCounts>.CreateValueCallback BuildLoanerCardCountsCallback = BuildLoanerCardCounts;
+    [ThreadStatic] private static Dictionary<string, int> exactLoanerScratch;
     private static readonly string[] DeckKeys = new[] { "custom", "mage", "warrior", "priest", "mage-frost", "warrior-control", "priest-combo", "paladin", "paladin-control"
 #if ENGINE_SOURCE
         , LocalDecks.TestShowcaseId, LocalDecks.TestDecisionsId, LocalDecks.TestStandardBatch1Id,
@@ -318,7 +358,8 @@ internal static class NativeUIProjection
     // entry for each id. Cards outside it exist natively only once owned (from the collection packet) and only in the
     // owned version, so they never list as missing and CanUpgradeCardToGolden answers NotUpgradable.
     internal static List<string> NativeCollectiblePool(IEnumerable<string> craftable, IEnumerable<LocalCardCount> owned = null) => Supported.Concat(CosmeticHeroPool)
-        .Concat(LocalDecks.ClassicCards.Value.Select(card => card.Id)).Concat(LocalDecks.WildCards.Value.Select(card => card.Id)).Concat((craftable ?? Enumerable.Empty<string>()).Where(id => !LocalDecks.HiddenClassicCard(id))).Concat(OwnedGrantOnlyIds(owned))
+        .Concat(LocalDecks.ClassicCards.Value.Select(card => card.Id)).Concat(LocalDecks.WildCards.Value.Select(card => card.Id))
+        .Concat(LocalDecks.FreeLegacyIds).Concat((craftable ?? Enumerable.Empty<string>()).Where(id => !LocalDecks.HiddenClassicCard(id))).Concat(OwnedGrantOnlyIds(owned))
         .Distinct(StringComparer.Ordinal).OrderBy(id => id).ToList();
     private static bool AdmittedGrantOnly(string id) => LocalWelcomeGift.HistoricalCardIds.Contains(id)
         && LocalProfile.KnownLedgerCard(id) && LocalCardCatalog.InActiveMeta(SabberStoneCore.Model.Cards.FromId(id));
@@ -327,7 +368,7 @@ internal static class NativeUIProjection
     // Deck-slot collectibility: native EvaluateSlot checks it before ownership, so narrowing it turns missing cards
     // (blue ghosts) into invalid ones. Keep the historical predicate and only add owned admitted grants.
     internal static bool IsNativeCollectible(string id, LocalProfile profile) =>
-        LocalDecks.IsLegalClassicCard(id) || LocalDecks.IsAdmittedWildCard(id) || Supported.Contains(id) || LocalDecks.TestStandardCardIds.Contains(id) || CosmeticHeroPool.Contains(id)
+        LocalDecks.IsLegalClassicCard(id) || LocalDecks.IsAdmittedWildCard(id) || LocalDecks.IsFreeLegacyCard(id) || Supported.Contains(id) || LocalDecks.TestStandardCardIds.Contains(id) || CosmeticHeroPool.Contains(id)
         || (AdmittedGrantOnly(id) && profile.TotalOwnedCount(id) > 0);
     internal static readonly HashSet<string> Supported = new HashSet<string>(LocalEconomy.Catalog.Select(c => c.Id)
 #if STANDARD_PROOF
@@ -347,6 +388,8 @@ internal static class NativeUIProjection
         .Concat(LocalCardCatalog.CardStateGeneratedIds.Select(SabberStoneCore.Model.Cards.FromId))
         .Concat(LocalCardCatalog.SupplementalGeneratedIds.Select(SabberStoneCore.Model.Cards.FromId).Where(card => card != null))
         .Concat(LocalCardCatalog.LegacyGeneratedPublicIds.Select(SabberStoneCore.Model.Cards.FromId).Where(card => card != null))
+        .Append(SabberStoneCore.Model.Cards.FromId("EX1_323"))
+        .Where(card => card != null)
         .GroupBy(card => card.Id, StringComparer.Ordinal).ToDictionary(group => group.Key, group => group.First(), StringComparer.Ordinal);
     private static readonly HashSet<SabberStoneCore.Enums.GameTag> DefinitionTags = new HashSet<SabberStoneCore.Enums.GameTag> {
         SabberStoneCore.Enums.GameTag.COLLECTIBLE, SabberStoneCore.Enums.GameTag.CLASS,
@@ -384,6 +427,26 @@ internal static class NativeUIProjection
 #if STANDARD_PROOF
     internal static bool UseOriginalProofDefinition(string id) => StandardProofNative.CollectibleIds.Contains(id);
 #endif
+    // Retail 37.0 stores EX1_323 as a Hero card while SoloStone's engine plays the legacy 9-mana 3/15 minion (VAN_EX1_323).
+    // CORE_EX1_323 remains the modern Core Hero card everywhere.
+    internal static string LegacyPresentationId(string cardId) =>
+        cardId == "EX1_323" ? "VAN_EX1_323" : cardId;
+    internal static string PackPresentationId(string packType, string cardId) =>
+        packType != FairPackRules.Classic ? LegacyPresentationId(cardId) : cardId;
+    internal static string ReceiptCardIdFromPresentation(string packType, string presentedId) =>
+        packType != FairPackRules.Classic && presentedId == "VAN_EX1_323" ? "EX1_323" : presentedId;
+    internal static string[] NormalizedBatchReceipt(string packType, IEnumerable<(string CardId, int Premium)> presented, int packs) =>
+        BatchReceipt(presented.Select(card => LocalPackCard.ReceiptKey(
+            ReceiptCardIdFromPresentation(packType, card.CardId), card.Premium)).ToArray(), packs);
+    internal static bool TryGetLegacyDisplayText(bool active, string cardId, Func<string, string> defaultVariant, out string text)
+    {
+        text = null;
+        if (!active || cardId != "EX1_323" || defaultVariant == null) return false;
+        var card = SabberStoneCore.Model.Cards.FromId(cardId);
+        if (card == null || string.IsNullOrEmpty(card.Text)) return false;
+        text = defaultVariant(card.Text);
+        return !string.IsNullOrEmpty(text);
+    }
     internal static bool SupportsPreview(string id) => id != null && PreviewCards.ContainsKey(id);
     internal static bool TryGetDefinitionTag(bool definitionContext, bool definitionsLoaded,
         bool canonicalDefinition, string id, int nativeTag, out int value)
@@ -395,6 +458,7 @@ internal static class NativeUIProjection
 #if ENGINE_SOURCE
         if ((nativeTag == 2352 || nativeTag == 2353) && card.Type != SabberStoneCore.Enums.CardType.LOCATION) return false;
 #endif
+        if (engineTag == SabberStoneCore.Enums.GameTag.ARMOR && card.Id == "EX1_323") { value = 0; return true; }
         if (!DefinitionTags.Contains(engineTag) && !IsModernQuestDefinitionTag(card, engineTag)) return false;
         if (engineTag == SabberStoneCore.Enums.GameTag.HEALTH && card.Type == SabberStoneCore.Enums.CardType.WEAPON)
             engineTag = SabberStoneCore.Enums.GameTag.DURABILITY;
@@ -409,6 +473,7 @@ internal static class NativeUIProjection
 #if ENGINE_SOURCE
         if ((nativeTag == 2352 || nativeTag == 2353) && card.Type != SabberStoneCore.Enums.CardType.LOCATION) return false;
 #endif
+        if (engineTag == SabberStoneCore.Enums.GameTag.ARMOR && card.Id == "EX1_323") { value = 0; return true; }
         if (!DefinitionTags.Contains(engineTag) && !FlattenedDbfTags.Contains(engineTag)
             && !IsModernQuestDefinitionTag(card, engineTag)) return false;
         if (engineTag == SabberStoneCore.Enums.GameTag.HEALTH && card.Type == SabberStoneCore.Enums.CardType.WEAPON)
@@ -551,7 +616,7 @@ internal static class NativeUIProjection
         // Test loaners reserve 900000010..900000039, DK band 900000040..900000049 and seat band
         // 900000050..900000079 and keyword band 900000130..149, card-state band 900000150..158, batch-11 band 900000170..179; personal IDs start at 910000010. Mechanic-families seats: 900000029..39 and 900000047; Azalina 20-card loaner: 900000049.
         for (int i = 0; i < LocalDecks.ClassicStarters.Count; i++)
-            if (key == LocalDecks.ClassicStarters[i].Id) return 900000251L + i;
+            if (key == LocalDecks.ClassicStarters[i].Id) return FirstClassicStarterId + i;
         if (key == LocalDecks.ClassicProofId) return 900000250L;
         if (key == "test-standard-azalina-priest") return 900000049L;
         if (key == "test-keywords-cfa-paladin") return 900000130L;
@@ -693,7 +758,9 @@ internal static class NativeUIProjection
     internal static bool IsPersonalId(long deckId) => deckId == LegacyPersonalDeckId
         || deckId >= FirstAllocatedPersonalDeckId;
     private static IEnumerable<string> LoanerKeys => DeckKeys.Skip(1).Concat(LocalDecks.ClassicStarters.Select(deck => deck.Id));
-    internal static bool IsLoanerId(long deckId) => LoanerKeys.Any(key => DeckId(key) == deckId);
+    // Per-frame callers ask this for every deck in the tray, so it never walks the loaner list.
+    internal static bool IsLoanerId(long deckId) => FixedLoanerIds.Value.Contains(deckId)
+        || deckId >= FirstClassicStarterId && deckId < FirstClassicStarterId + LocalDecks.ClassicStarters.Count;
     internal static bool TryProjectDeckBoxLock(bool probeActive, bool collectionContext, long deckId,
         out bool locked)
     {
@@ -710,10 +777,30 @@ internal static class NativeUIProjection
         var hidden = new HashSet<string>(hiddenLoaners ?? Enumerable.Empty<string>(), StringComparer.Ordinal);
         return projected.Where(key => !hidden.Contains(key)).ToArray();
     }
+    private static string LoanerKeyForId(long deckId)
+    {
+        if (FixedLoanerKeysById.Value.TryGetValue(deckId, out string key)) return key;
+        if (deckId >= FirstClassicStarterId)
+        {
+            long index = deckId - FirstClassicStarterId;
+            var classic = LocalDecks.ClassicStarters;
+            if (index < classic.Count) return classic[(int)index].Id;
+        }
+        return null;
+    }
     // Core and Classic starter loaners can be "deleted" from the tray: that hides them for the save (LocalProfile.HideLoaner).
-    internal static string HideableLoanerKey(long deckId) =>
-        LocalDecks.PlayerCoreStarterDecks.Concat(LocalDecks.ClassicStarters)
-            .Select(deck => deck.Id).FirstOrDefault(key => DeckId(key) == deckId);
+    internal static string HideableLoanerKey(long deckId)
+    {
+        if (!IsLoanerId(deckId)) return null;
+        if (HideableCoreStarterKeysById.Value.TryGetValue(deckId, out string key)) return key;
+        if (deckId >= FirstClassicStarterId)
+        {
+            long index = deckId - FirstClassicStarterId;
+            var classic = LocalDecks.ClassicStarters;
+            if (index < classic.Count) return classic[(int)index].Id;
+        }
+        return null;
+    }
     internal static bool CanMutatePersonal(long deckId, IEnumerable<long> persistedIds) => IsPersonalId(deckId)
         && persistedIds != null && persistedIds.Contains(deckId);
     // Owner 2026-10-30: test/showcase loaners (and the legacy pinned decks only a harness selector shows) are for Sandbox
@@ -1051,13 +1138,64 @@ internal static class NativeUIProjection
         "Local deck " + id + " was saved, but the Collection display could not refresh: "
         + ErrorDetail(detail)
         + ". Reopen Collection to load the durable deck.";
+    private static LoanerCardCounts BuildLoanerCardCounts(LocalDeck loaner)
+    {
+        var counts = new LoanerCardCounts();
+        foreach (string id in loaner.CardIds)
+        {
+            counts.Total++;
+            if (id == null) { counts.NullCount++; continue; }
+            counts.Counts.TryGetValue(id, out int current);
+            counts.Counts[id] = current + 1;
+        }
+        return counts;
+    }
     internal static bool IsExactLoaner(long deckId, string hero, IEnumerable<string> ids)
     {
-        string key = LoanerKeys.SingleOrDefault(candidate => DeckId(candidate) == deckId);
-        if (key == null || ids == null) return false;
+        if (ids == null || !IsLoanerId(deckId)) return false;
+        string key = LoanerKeyForId(deckId);
+        if (key == null) return false;
         var loaner = LocalDecks.Get(key);
-        return hero == loaner.Hero && ids.OrderBy(id => id, StringComparer.Ordinal)
-            .SequenceEqual(loaner.CardIds.OrderBy(id => id, StringComparer.Ordinal));
+        if (hero != loaner.Hero) return false;
+        if (!ExactLoanerCounts.TryGetValue(loaner, out var expected))
+            expected = ExactLoanerCounts.GetValue(loaner, BuildLoanerCardCountsCallback);
+        if (ids is ICollection<string> collection && collection.Count != expected.Total) return false;
+        var scratch = exactLoanerScratch ?? (exactLoanerScratch = new Dictionary<string, int>(expected.Counts.Count, StringComparer.Ordinal));
+        scratch.Clear();
+        int total = 0, nullCount = 0;
+        try
+        {
+            bool CountOne(string id)
+            {
+                total++;
+                if (total > expected.Total) return false;
+                if (id == null)
+                {
+                    if (++nullCount > expected.NullCount) return false;
+                    return true;
+                }
+                if (!expected.Counts.TryGetValue(id, out int want)) return false;
+                scratch.TryGetValue(id, out int have);
+                if (have + 1 > want) return false;
+                scratch[id] = have + 1;
+                return true;
+            }
+            if (ids is IList<string> list)
+            {
+                for (int i = 0; i < list.Count; i++)
+                    if (!CountOne(list[i])) return false;
+            }
+            else
+            {
+                foreach (string id in ids)
+                    if (!CountOne(id)) return false;
+            }
+            return total == expected.Total && nullCount == expected.NullCount && scratch.Count == expected.Counts.Count;
+        }
+        finally
+        {
+            scratch.Clear();
+        }
     }
     private static bool ValidPackCardKey(string key)
     {

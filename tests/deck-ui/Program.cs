@@ -149,6 +149,11 @@ Check(HandheldPolicy.RateToRestore(90, 144) == 0, "a raised rate is not lowered"
 Check(HandheldPolicy.ProtectFrameRate(true, false) && HandheldPolicy.ProtectFrameRate(true, true), "Deck host protects the saved frame rate in every UI mode");
 Check(HandheldPolicy.ProtectFrameRate(false, true), "Phone/Tablet UI mode protects the saved frame rate on a non-Deck host");
 Check(!HandheldPolicy.ProtectFrameRate(false, false), "Desktop UI mode on a non-Deck host keeps the native battery throttle");
+Check(HandheldPolicy.IsSteamDeck(true, _ => null), "guarded Deck host is Steam Deck");
+Check(HandheldPolicy.IsSteamDeck(false, k => k == "SOLOSTONE_STEAM_DECK" ? "1" : null), "SOLOSTONE_STEAM_DECK=1 enables Steam Deck UI defaults");
+Check(HandheldPolicy.IsSteamDeck(false, k => k == "SteamDeck" ? "1" : null), "SteamDeck=1 enables Steam Deck UI defaults");
+Check(!HandheldPolicy.IsSteamDeck(false, k => k == "SOLOSTONE_STEAM_DECK" ? "0" : null), "non-1 values do not enable Steam Deck UI defaults");
+Check(!HandheldPolicy.IsSteamDeck(false, _ => null), "absent env vars do not enable Steam Deck UI defaults");
 // Game Menu rows: Achievements dropped, save selector relabelled, divider runs collapsed.
 var rows = new List<string> { "SoloStoneHelpButton", "SoloStoneAchievementsButton", "SoloStoneSaveSelection", null, "OptionsButton" };
 var relabelled = new List<string>();
@@ -266,6 +271,97 @@ foreach (var (label, scale) in new[] { ("1280x720", 1f), ("1280x800", 800f / 720
     var settled = DeckGuideLayout.Place(back, frame, play, new[] { collection }, out int later);
     Check(settled.HasValue && later >= 1 && later <= 2, "Play clear: the button appears near Back " + label);
     Check(DeckGuideLayout.Place(new DeckRect(0, 0, 0, 0), frame, play, new DeckRect[0], out int noBack) == null && noBack == 0, "Back without a rect: no button " + label);
+}
+
+// Ranked deck picker "Cash In" button over the reward chest (ChestRewardsLayout) at 1280x720 and 1920x1080.
+foreach (var (label, scale) in new[] { ("1280x720", 1f), ("1920x1080", 1.5f) })
+{
+    float sw = 1280 * scale, sh = 720 * scale;
+    DeckRect Box(float left, float top, float width, float height) => new DeckRect(left * scale, (720 - top - height) * scale, width * scale, height * scale);
+    var chest = Box(940, 62, 86, 108);
+    var medal = Box(828, 62, 74, 130);
+    var heroPower = Box(1015, 250, 72, 92);
+    var play = Box(869, 534, 130, 128);
+    var back = Box(1028, 646, 63, 32);
+    var collection = Box(386, 639, 190, 34);
+    var obstacles = new[] { medal, heroPower, play, back, collection };
+
+    var placed = ChestRewardsLayout.Place(chest, sw, sh, obstacles, out int slot);
+    Check(placed.HasValue && slot == 1, "Cash In prefers slot 1 (chest bottom band) " + label);
+    var r = placed!.Value;
+    float cx = chest.X + chest.Width / 2f;
+    Check(Math.Abs((r.X + r.Width / 2f) - cx) < .01f && Math.Abs(r.Y - (chest.Y + chest.Height * .02f)) < .01f,
+        "slot 1 centers horizontally on chest bottom " + label);
+    Check(r.X >= chest.X - 25 * scale && r.X + r.Width <= chest.X + chest.Width + 25 * scale,
+        "slot 1 stays compact around the chest width " + label);
+    float aspect = r.Width / r.Height;
+    Check(aspect >= ChestRewardsLayout.MinAspect - .001f && aspect <= ChestRewardsLayout.MaxAspect + .001f,
+        "Cash In plank aspect stays balanced " + label + " aspect=" + aspect);
+    Check(r.X >= 0 && r.Y >= 0 && r.X + r.Width <= sw && r.Y + r.Height <= sh,
+        "Cash In stays inside screen " + label);
+    Check(obstacles.All(o => !OptionsPaceLayout.Overlap(r, o)), "Cash In clears all picker obstacles " + label);
+
+    // Fallback order: blocking slots 1..k with targeted blockers moves cleanly to slot k+1.
+    var slot1 = ChestRewardsLayout.Place(chest, sw, sh, new DeckRect[0], out int got1);
+    Check(slot1.HasValue && got1 == 1, "Cash In picks slot 1 first " + label);
+    var block1 = new DeckRect(chest.X + chest.Width * .25f, slot1!.Value.Y, chest.Width * .5f, 4 * scale);
+    var slot2 = ChestRewardsLayout.Place(chest, sw, sh, new[] { block1 }, out int got2);
+    Check(slot2.HasValue && got2 == 2, "Cash In falls back to slot 2 " + label);
+    var block2 = new DeckRect(chest.X + chest.Width * .25f, slot2!.Value.Y, chest.Width * .5f, slot2.Value.Height);
+    var slot3 = ChestRewardsLayout.Place(chest, sw, sh, new[] { block1, block2 }, out int got3);
+    Check(slot3.HasValue && got3 == 3, "Cash In falls back to slot 3 " + label);
+    var block3 = new DeckRect(chest.X + chest.Width * .25f, slot3!.Value.Y, chest.Width * .5f, slot3.Value.Height);
+    var slot4 = ChestRewardsLayout.Place(chest, sw, sh, new[] { block1, block2, block3 }, out int got4);
+    Check(slot4.HasValue && got4 == 4, "Cash In falls back to slot 4 " + label);
+    var block4 = new DeckRect(slot4!.Value.X + slot4.Value.Width * .25f, slot4.Value.Y, slot4.Value.Width * .5f, slot4.Value.Height);
+    var slot5 = ChestRewardsLayout.Place(chest, sw, sh, new[] { block1, block2, block3, block4 }, out int got5);
+    Check(slot5.HasValue && got5 == 5, "Cash In falls back to slot 5 " + label);
+    var block5 = new DeckRect(slot5!.Value.X + slot5.Value.Width * .25f, slot5.Value.Y, slot5.Value.Width * .5f, slot5.Value.Height);
+    Check(ChestRewardsLayout.Place(chest, sw, sh, new[] { block1, block2, block3, block4, block5 }, out int exhausted) == null && exhausted == 0,
+        "all five slots blocked returns null " + label);
+    var slots = new[] { slot1!.Value, slot2.Value, slot3.Value, slot4.Value, slot5.Value };
+
+    // Degenerate inputs, empty obstacles, and off-screen chest.
+    var ignored = ChestRewardsLayout.Place(chest, sw, sh, new[] { new DeckRect(0, 0, 0, 0) }, out int emptyObs);
+    Check(ignored.HasValue && emptyObs == 1 && ignored.Value.Equals(slots[0]),
+        "empty obstacle rects are ignored " + label);
+    Check(ChestRewardsLayout.Place(new DeckRect(0, 0, 0, 0), sw, sh, obstacles, out int badChest) == null && badChest == 0,
+        "degenerate chest returns null " + label);
+    Check(ChestRewardsLayout.Place(chest, 0, sh, obstacles, out int badScreen) == null && badScreen == 0,
+        "degenerate screen returns null " + label);
+    Check(ChestRewardsLayout.Place(new DeckRect(-500 * scale, -500 * scale, 86 * scale, 108 * scale), sw, sh, new DeckRect[0], out int offscreen) == null && offscreen == 0,
+        "off-screen chest returns null " + label);
+}
+
+// Measured 1280x800 Gold 10 3D reward chest fixtures (Desktop and Phone) plus fallback-obstacle enforcement.
+{
+    var dChest = new DeckRect(954.1f, 584.4f, 142.1f, 151.1f);
+    var dBack = new DeckRect(1070.9f, 45.5f, 69.6f, 35.3f);
+    var dPlay = new DeckRect(894f, 61f, 149f, 130f);
+    var dColl = new DeckRect(357.4f, 52.6f, 211.5f, 37.8f);
+    var dMedalInflated = new DeckRect(820f, 570f, 150f, 165f); // inflated glow overlapping slot 1 edge
+    var dSlot1 = ChestRewardsLayout.Place(dChest, 1280, 800, new[] { dBack, dPlay, dColl }, out int dGot1, new[] { dMedalInflated });
+    Check(dSlot1.HasValue && dGot1 == 1, "Desktop 1280x800 ignores inflated fallback obstacles for slot 1");
+    var dBlock1 = new DeckRect(dChest.X + dChest.Width * .25f, dSlot1!.Value.Y, dChest.Width * .5f, 4f);
+    var dBelow = new DeckRect(dChest.X, dChest.Y - 40f, dChest.Width, 38f); // blocks slot 2
+    var dFallback = ChestRewardsLayout.Place(dChest, 1280, 800, new[] { dBlock1, dBack, dPlay, dColl }, out int dGotFb, new[] { dBelow });
+    Check(dFallback.HasValue && dGotFb != 1 && dGotFb != 2 && !OptionsPaceLayout.Overlap(dFallback.Value, dBelow),
+        "Desktop fallback slots skip fallback obstacles");
+
+    var pChest = new DeckRect(548.1f, 206.8f, 168.5f, 179.8f);
+    var pBack = new DeckRect(8.5f, 55.4f, 152.1f, 91.9f);
+    var pPlay = new DeckRect(907f, 136f, 201f, 172f);
+    var pMedalInflated = new DeckRect(530f, 235f, 195f, 200f);
+    var pSlot1 = ChestRewardsLayout.Place(pChest, 1280, 800, new[] { pBack, pPlay }, out int pGot1, new[] { pMedalInflated });
+    Check(pSlot1.HasValue && pGot1 == 1
+        && Math.Abs((pSlot1.Value.X + pSlot1.Value.Width / 2f) - (pChest.X + pChest.Width / 2f)) < .01f
+        && pSlot1.Value.Width * .94f <= pChest.Width,
+        "Phone 1280x800 centers slot 1 inside chest width despite inflated medal fallback obstacle");
+    var pBlock1 = new DeckRect(pChest.X + pChest.Width * .25f, pSlot1!.Value.Y, pChest.Width * .5f, 4f);
+    var pBelow = new DeckRect(pChest.X, pChest.Y - 40f, pChest.Width, 38f); // hero power blocking slot 2
+    var pFallback = ChestRewardsLayout.Place(pChest, 1280, 800, new[] { pBlock1, pBack, pPlay }, out int pGotFb, new[] { pBelow });
+    Check(pFallback.HasValue && pGotFb != 1 && pGotFb != 2 && !OptionsPaceLayout.Overlap(pFallback.Value, pBelow),
+        "Phone fallback slots skip hero power fallback obstacle");
 }
 
 // Phone picker screenshot at 1280x720, with the selected deck panel open.

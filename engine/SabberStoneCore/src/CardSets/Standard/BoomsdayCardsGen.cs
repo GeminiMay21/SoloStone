@@ -1105,7 +1105,7 @@ namespace SabberStoneCore.CardSets.Standard
 					{
 						if (minions.Length > 1) g.OnRandomHappened(true);
 						drawnMinion = minions[minions.Length == 1 ? 0 : g.Random.Next(minions.Length)];
-						Generic.Draw(c, drawnMinion);
+						drawnMinion = Generic.Draw(c, drawnMinion);
 					}
 
 					// The drawn minion's own triggers may have drawn more cards (e.g. EDR_260t), so the
@@ -1117,7 +1117,7 @@ namespace SabberStoneCore.CardSets.Standard
 					{
 						if (spells.Length > 1) g.OnRandomHappened(true);
 						drawnSpell = spells[spells.Length == 1 ? 0 : g.Random.Next(spells.Length)];
-						Generic.Draw(c, drawnSpell);
+						drawnSpell = Generic.Draw(c, drawnSpell);
 					}
 
 					if (drawnMinion != null && drawnSpell != null
@@ -2145,14 +2145,8 @@ namespace SabberStoneCore.CardSets.Standard
 						new FilterStackTask(SelfCondition.IsMinion),
 						new RandomTask(1, EntityType.STACK),
 						new RemoveFromDeck(EntityType.STACK),
-						new FuncNumberTask(p =>
-						{
-							if (p.Zone != null)
-								Generic.RemoveFromZone(p.Controller, p);
-							return 0;
-						}),
-						new SummonTask(),
-						new MoveToDeck(EntityType.SOURCE))))
+						new MoveToDeck(EntityType.SOURCE),
+						new SummonTask())))
 			}));
 
 			// --------------------------------------- MINION - WARLOCK
@@ -3209,7 +3203,12 @@ namespace SabberStoneCore.CardSets.Standard
 				Trigger = new Trigger(TriggerType.SHUFFLE_INTO_DECK)
 				{
 					TriggerSource = TriggerSource.FRIENDLY_EVENT_SOURCE,
-					SingleTask = new CopyTask(EntityType.TARGET, Zone.DECK)
+					SingleTask = new CustomTask((g, c, s, t, stack) =>
+					{
+						if (t == null) return;
+						new CopyTask(EntityType.TARGET, Zone.DECK, toOpponent: t.Controller != c)
+							.Process(g, c, s, t, new TaskStack());
+					})
 				}
 			}));
 

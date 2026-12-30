@@ -37,6 +37,7 @@ internal static class PluginSourcePins
         foreach (string labOnly in new[] { "GrantGoldForTest", "MaximumTestGoldGrant", "TypeQuantityForTest", "HandleCraftingTest",
             "\"OnInputComplete\"", "HoldUntil", "AmountDiagnostics", "GrantCardTokensForTest", "DoublePress", "DoubleRelease", "\"board-props\"",
             "\"sandbox-stage\"", "SandboxStage", "sandboxStartConfig", "sandboxNpcDifficulty", "\"npcHandMods\"", "NpcHandMods",
+            "\"humanLoadout\"", "\"npcLoadout\"", "\"humanScriptData\"", "\"npcScriptData\"", "ApplySandboxConfig",
             "RecordAcceptedOption", "lastAcceptedOption" })
             if (releaseText.Contains(labOnly)) failures.Add("lab-only test-control code reaches the release build: " + labOnly);
         if (!ReleaseSource("#if !SOLOSTONE_RELEASE\nA\n#else\nB\n#endif\n#if SOLOSTONE_RELEASE\nC\n#endif\n#if X\nD\n#endif").Equals("B\nC\nD")
@@ -146,6 +147,8 @@ internal static class PluginSourcePins
         if (!disconnectBody.Contains("private static bool SuppressIdleKick() => false;"))
             failures.Add("the idle-kick guard must stay trivial and off (InactivePlayerKicker.Update calls it every frame, #185 review)");
         DeckImportPins(root, failures);
+        ClientEnumManifestPins(root, failures);
+        DuelsUxPins(root, failures);
         RunModePins(root, failures);
         WeaponDurabilityAndHandPositionPins(root, failures);
         CollectionUiPins(root, failures);
@@ -154,6 +157,8 @@ internal static class PluginSourcePins
         FeatsDrawerPins(root, failures);
         FavoriteHeroPins(root, failures);
         CashInChestPins(root, failures);
+        ChestRewardsButtonPins(root, failures);
+        ClientOptionPins(root, failures);
         string trackerSource = File.ReadAllText(Path.Combine(root, "plugin/NativeMatchTracker.cs"));
         if (!trackerSource.Contains("TrackerSizing.Size(defaultWidth, widthShare, TrackerSizing.MinWidthShare)")
             || !trackerSource.Contains("TrackerSizing.Size(defaultHeight, heightShare, TrackerSizing.MinHeightShare)")
@@ -162,11 +167,46 @@ internal static class PluginSourcePins
             failures.Add("deck tracker panel must size through TrackerSizing, save its size when a drag ends, and take input only while its panel is shown");
         if (File.ReadAllText(Path.Combine(root, "plugin/OfflineProbe.cs")).Contains("NativeMatchTracker.Draw") == false)
             failures.Add("OfflineProbe.OnGUI must still call NativeMatchTracker.Draw (it carries the tracker's mouse and wheel events)");
+        string Body(string source, string opening)
+        {
+            int start = source.IndexOf(opening, StringComparison.Ordinal);
+            int end = start < 0 ? -1 : source.IndexOf("\n    }", start, StringComparison.Ordinal);
+            return start < 0 || end < 0 ? "" : source.Substring(start, end - start);
+        }
+        string bridgeSource = File.ReadAllText(Path.Combine(root, "plugin/ClientBridge.cs"));
+        if (!Body(bridgeSource, "private static bool GetGameState()").Contains("if (stageTimeoutQuitRequested) return false;", StringComparison.Ordinal))
+            failures.Add("ClientBridge.GetGameState must reject late gameplay requests after stage timeout quit is latched");
+        string cosmeticsSource = File.ReadAllText(Path.Combine(root, "plugin/NativeCosmetics.cs"));
+        string refreshBacks = Body(cosmeticsSource, "internal static void RefreshCardBacks()");
+        string publishBody = Body(File.ReadAllText(Path.Combine(root, "plugin/NativeUIProbe.cs")), "private static void Publish(object dto)");
+        string fatalBody = Body(File.ReadAllText(Path.Combine(root, "plugin/OfflineProbe.cs")), "private void Fatal(Exception error)");
+        if (!Body(cosmeticsSource, "private static bool SelectLocalCardBack(int __0, bool __1)").Contains("RefreshCardBacks();", StringComparison.Ordinal)
+            || Body(cosmeticsSource, "private static bool SelectLocalCardBack(int __0, bool __1)").Contains("RefreshCosmetics();", StringComparison.Ordinal)
+            || !Body(cosmeticsSource, "private static void ApplyLocalHeroFavorite(TAG_CLASS tag, NetCache.CardDefinition hero, bool favorite, bool equip)").Contains("RefreshHeroSkins();", StringComparison.Ordinal)
+            || Body(cosmeticsSource, "private static void ApplyLocalHeroFavorite(TAG_CLASS tag, NetCache.CardDefinition hero, bool favorite, bool equip)").Contains("RefreshCosmetics();", StringComparison.Ordinal)
+            || !refreshBacks.Contains("ReferenceEquals(cardBacksPublishedProfile, Profile)", StringComparison.Ordinal)
+            || refreshBacks.IndexOf("ProcessNewFavoriteCardBack(back, true);", StringComparison.Ordinal) < 0
+            || refreshBacks.IndexOf("cardBacksPublishedProfile = Profile;", StringComparison.Ordinal) <= refreshBacks.IndexOf("ProcessNewFavoriteCardBack(back, true);", StringComparison.Ordinal)
+            || refreshBacks.IndexOf("lastNotifiedCardBackFavorites = Profile.FavoriteCardBacks.ToArray();", StringComparison.Ordinal) <= refreshBacks.IndexOf("ProcessNewFavoriteCardBack(back, true);", StringComparison.Ordinal)
+            || publishBody.IndexOf("publisher.MakeGenericMethod", StringComparison.Ordinal) < 0
+            || publishBody.IndexOf("cache[dto.GetType()] = dto;", StringComparison.Ordinal) <= publishBody.IndexOf("publisher.MakeGenericMethod", StringComparison.Ordinal)
+            || fatalBody.Contains("Application.Quit", StringComparison.Ordinal)
+            || !fatalBody.Contains("RequestQuit(", StringComparison.Ordinal)
+            || fatalBody.Contains("enabled = false;", StringComparison.Ordinal))
+            failures.Add("Cosmetic favorite refresh scoping/ordering, Publish cache ordering, and OfflineProbe fatal quit handling drifted");
         if (failures.Count != 0) throw new Exception(string.Join("\n", failures));
         Console.WriteLine("PASS plugin source-text pins (achievement toast, reward UI, format lock, shop open, creation portrait, deck-code import, Dungeon Run, collection reprints, Arena v0.2, Feats drawer, favourite heroes)");
     }
 
     // The client-free suites exercise the page policy. Pin the Unity entry points that invoke it.
+    // #779: the compiler bakes a bare Option.MEMBER in as a number, and the number differs between the client lines.
+    private static void ClientOptionPins(string root, List<string> failures)
+    {
+        foreach (string file in Directory.GetFiles(Path.Combine(root, "plugin"), "*.cs", SearchOption.AllDirectories))
+            foreach (Match baked in Regex.Matches(File.ReadAllText(file), @"(?<![\w.]|nameof\()Option\.[A-Z][A-Z0-9_]+\b"))
+                failures.Add(Path.GetFileName(file) + " bakes in the number of " + baked.Value + "; use ClientEnum.Named<Option>(nameof(" + baked.Value + "))");
+    }
+
     private static void ModernLoanerPickerPins(string root, List<string> failures)
     {
         string picker = File.ReadAllText(Path.Combine(root, "plugin/NativeLoanerPicker.cs"));
@@ -332,7 +372,7 @@ internal static class PluginSourcePins
             failures.Add("a refused Done must keep the draft editor open for correction");
         string profile = File.ReadAllText(Path.Combine(root, "plugin/LocalProfile.cs"));
         foreach (string required in new[] { "public bool SeenRemoveCardTip", "public bool MarkRemoveCardTipSeen()",
-            "SeenRemoveCardTip = data.SeenRemoveCardTip" })
+            "SeenRemoveCardTip = source.SeenRemoveCardTip" })
             if (!profile.Contains(required)) failures.Add("remove-card tip flag lost its save plumbing: " + required);
         string projection = File.ReadAllText(Path.Combine(root, "plugin/NativeUIProjection.cs"));
         foreach (string required in new[] { "case \"HAS_REMOVED_CARD_FROM_DECK\":", "internal static bool MergesIntoCoreReprint(",
@@ -675,6 +715,50 @@ internal static class PluginSourcePins
             failures.Add("Place must require a registered PopupRoot before mounting the chest plank");
     }
 
+    // Ranked deck picker "Cash In" button: a kit-fitted cloned menu plank over the chest that invokes ShowRankedRewardList.
+    private static void ChestRewardsButtonPins(string root, List<string> failures)
+    {
+        string chest = File.ReadAllText(Path.Combine(root, "plugin/NativeChestRewards.cs"));
+        string probe = File.ReadAllText(Path.Combine(root, "plugin/NativeUIProbe.cs"));
+        string tree = File.ReadAllText(Path.Combine(root, "plugin/NativeUiTree.cs"));
+        string manifest = File.ReadAllText(Path.Combine(root, "plugin/client-bindings.txt"));
+        foreach (string required in new[] {
+            "ObjectId = \"SoloStoneChestRewardsButton\"",
+            "NativeButtonKit.CloneTextPlank(",
+            "NativeButtonKit.FitOrThrow(",
+            "ChestRewardsLayout.Place(",
+            "ShowList?.Invoke(display, null)",
+            "NativeCashInRank.SelectedFormat()",
+            "CanCashInRank(",
+            "GetSelectedCollectionDeck()",
+            "Click(clone, rewardsWidget)",
+            "return live != null && ReferenceEquals(element.Handle, live);",
+            "PlacePhonePlank(clone, buttonCamera, anchor, target.Value, \"\")" })
+            if (!chest.Contains(required, StringComparison.Ordinal))
+                failures.Add("NativeChestRewards lost a required guard or kit call: " + required);
+        if (chest.Contains("FindFirstObjectByType", StringComparison.Ordinal) || chest.Contains("FindObjectOfType", StringComparison.Ordinal))
+            failures.Add("NativeChestRewards must not fall back to a global RankedPlayDisplay lookup");
+        foreach (string forbidden in new[] {
+            "LabelWidthScale", "PlateWidthScale", "ScaleRect(ButtonTextField", "new Vector3(1.4f" })
+            if (chest.Contains(forbidden, StringComparison.Ordinal))
+                failures.Add("NativeChestRewards must not scale root or guess label width: " + forbidden);
+        if (System.Text.RegularExpressions.Regex.IsMatch(chest, @"(clone|button)\.transform\.localScale\s*="))
+            failures.Add("NativeChestRewards must never assign localScale directly");
+        if (!probe.Contains("NativeChestRewards.Initialize(", StringComparison.Ordinal)
+            || !probe.Contains("NativeChestRewards.Update(", StringComparison.Ordinal))
+            failures.Add("NativeUIProbe must initialize and update NativeChestRewards");
+        if (!tree.Contains("Name(NativeChestRewards.Button, NativeChestRewards.Id);", StringComparison.Ordinal))
+            failures.Add("NativeUiTree must name NativeChestRewards.Button");
+        foreach (string row in new[] {
+            "F\tAssembly-CSharp\tRankedPlayDisplay\tm_rewardsContainerWidget",
+            "F\tAssembly-CSharp\tRankedPlayDisplay\tm_rankedMedalWidget",
+            "F\tAssembly-CSharp\tRankedPlayDisplay\tm_isDesiredHidden",
+            "F\tAssembly-CSharp\tDeckPickerTrayDisplay\tm_rankedPlayDisplay",
+            "M\tAssembly-CSharp\tRankedPlayDisplay\tHideChestTooltip" })
+            if (!manifest.Contains(row, StringComparison.Ordinal))
+                failures.Add("client-bindings.txt is missing a chest button row: " + row);
+    }
+
     // Deck-code import (#140): the clipboard import is served, never granting and never touching the server or the format.
     private static void DeckImportPins(string root, List<string> failures)
     {
@@ -743,5 +827,122 @@ internal static class PluginSourcePins
             "NativeWeaponDurabilityGate.ApplicationFocus(focused);" })
             if (!probe.Contains(required, StringComparison.Ordinal))
                 failures.Add("OfflineProbe lost weapon durability gate focus forwarding: " + required);
+    }
+
+    // #852: V rows pin baked client enum values so a shifted client enum fails V1 and native-bindings instead of silently drifting.
+    private static void ClientEnumManifestPins(string root, List<string> failures)
+    {
+        var rows = File.ReadAllLines(Path.Combine(root, "plugin/client-bindings.txt"))
+            .Where(line => line.StartsWith("V\t", StringComparison.Ordinal)).ToArray();
+        if (rows.Length == 0) { failures.Add("client-bindings.txt has no V rows pinning client enum values"); return; }
+        var pinnedTypes = new HashSet<string>(StringComparer.Ordinal);
+        foreach (string row in rows)
+        {
+            string[] parts = row.Split('\t');
+            if (parts.Length != 5 || parts[1].Length == 0 || parts[2].Length == 0 || parts[3].Length == 0
+                || !(long.TryParse(parts[4], System.Globalization.NumberStyles.AllowLeadingSign, System.Globalization.CultureInfo.InvariantCulture, out _)
+                    || ulong.TryParse(parts[4], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out _)))
+                failures.Add("client-bindings.txt has a malformed V row: " + row);
+            else pinnedTypes.Add(parts[2]);
+        }
+        foreach (string requiredType in new[] { "Box+ButtonType", "Box+State", "SceneMgr+Mode", "GameEntityOption",
+            "CollectionUtils+ViewMode", "EmoteType", "CollectionDeck+ChangeSource", "DeckRule+RuleType", "UIEventType" })
+            if (!pinnedTypes.Contains(requiredType))
+                failures.Add("client-bindings.txt is missing V rows for fragile client enum: " + requiredType);
+    }
+
+    private static void DuelsUxPins(string root, List<string> failures)
+    {
+        static string Body(string source, string opening)
+        {
+            int start = source.IndexOf(opening, StringComparison.Ordinal);
+            int end = start < 0 ? -1 : source.IndexOf("\n    }", start, StringComparison.Ordinal);
+            return start < 0 || end < 0 ? "" : source.Substring(start, end - start);
+        }
+        string deck = File.ReadAllText(Path.Combine(root, "plugin/NativeDuelsDeck.cs"));
+        string mode = File.ReadAllText(Path.Combine(root, "plugin/NativeDuelsMode.cs"));
+        string update = Body(deck, "internal static void Update(");
+        int lend = update.IndexOf("LendCollection(cm);", StringComparison.Ordinal);
+        int restore = update.IndexOf("pendingInitialCards != null", StringComparison.Ordinal);
+        int filterOn = update.IndexOf("filteringActive = true;", StringComparison.Ordinal);
+        int enterEdit = update.IndexOf("EnterDeckEditForPVPDR", StringComparison.Ordinal);
+        if (lend < 0 || restore <= lend)
+            failures.Add("Duels deckbuilder must lend Season 1 cards before restoring saved draft slots");
+        if (filterOn < 0 || enterEdit <= filterOn)
+            failures.Add("Duels deckbuilder must enable collection filtering before entering edit mode");
+        string backOut = Body(deck, "private static bool BackOutPressed(");
+        if (!backOut.Contains("if (!opened || !IsTempDeck(activeDeck))", StringComparison.Ordinal)
+            || !backOut.Contains("Navigation.PushUnique(openedTray.OnBackOutOfContainerContents);", StringComparison.Ordinal))
+            failures.Add("Duels deckbuilder Back must abort before open and re-push navigation on failed draft save");
+        string pause = Body(deck, "private static bool TryPauseAndClose(");
+        int saveAt = pause.IndexOf("save(currentCards", StringComparison.Ordinal);
+        int closeAt = saveAt < 0 ? -1 : pause.IndexOf("Close();", saveAt, StringComparison.Ordinal);
+        if (saveAt < 0 || closeAt <= saveAt || !pause.Contains("if (requireSave && !saved) return false;", StringComparison.Ordinal)
+            || !pause.Contains("preserveUneditedPartialRestore", StringComparison.Ordinal))
+            failures.Add("Duels deckbuilder must save draft before closing, keep editor open on save failure, and preserve unedited partial restores");
+        if (!Body(deck, "internal static void Open(").Contains("if (!craftingProtectionReady)", StringComparison.Ordinal)
+            || !deck.Contains("\"MassDisenchant\"", StringComparison.Ordinal)
+            || !deck.Contains("craftingProtectionReady = trayGuardsOk && cardGuardsOk;", StringComparison.Ordinal))
+            failures.Add("Duels deckbuilder must guard MassDisenchant and require all tray and card crafting guards");
+        string done = Body(deck, "private static bool DonePressed(");
+        int confirmAt = done.IndexOf("confirm(cards", StringComparison.Ordinal);
+        int doneCloseAt = done.IndexOf("Close();", StringComparison.Ordinal);
+        if (confirmAt < 0 || doneCloseAt <= confirmAt || !done.Contains("if (!started) return false;", StringComparison.Ordinal))
+            failures.Add("Duels deckbuilder DonePressed must commit StartRunWithDeck before closing");
+        int confirmDiscard = mode.IndexOf("m_id = ConfirmDiscardPopupId", StringComparison.Ordinal);
+        int confirmEsc = confirmDiscard < 0 ? -1 : mode.IndexOf("m_keyboardEscIsCancel = true", confirmDiscard, StringComparison.Ordinal);
+        if (!mode.Contains("m_keyboardEscIsCancel = false", StringComparison.Ordinal)
+            || !mode.Contains("resumeGoBackPatched = TryPatch(harmony, typeof(AlertPopup), \"GoBack\"", StringComparison.Ordinal)
+            || !mode.Contains("SoloStone.Duels.ConfirmDiscardDraft", StringComparison.Ordinal)
+            || confirmEsc < 0
+            || !mode.Contains("LocalProfile.IsDraftCompatible(definition, draft)", StringComparison.Ordinal)
+            || !mode.Contains("ShowUniquePopup(", StringComparison.Ordinal))
+            failures.Add("Duels resume flow must preserve drafts on Escape/GoBack, confirm discard on unpatched GoBack with Escape=Keep, validate drafts, and use ShowUniquePopup");
+        if (!mode.Contains("TryPatch(harmony, typeof(EndGameTwoScoop), \"Show\", prefix: nameof(BannerWithoutXp));", StringComparison.Ordinal)
+            || !Body(mode, "private static void BannerWithoutXp(").Contains("if (OwnsMatch && __instance == EndGameScreen.Get()?.m_twoScoop) showXPBar = false;", StringComparison.Ordinal))
+            failures.Add("Duels end screen must hide the hero level XP bar via EndGameTwoScoop.Show prefix");
+        string vault = File.ReadAllText(Path.Combine(root, "plugin/NativeDuelsVaultUI.cs"));
+        if (!mode.Contains("ReportFightStartFailure(", StringComparison.Ordinal)
+            || !mode.Contains("pendingSettlement", StringComparison.Ordinal)
+            || !mode.Contains("PreviewScalingTreasure(", StringComparison.Ordinal)
+            || !mode.Contains("ShowRewards_Quest(", StringComparison.Ordinal)
+            || !mode.Contains("TriggerChestFallback(", StringComparison.Ordinal)
+            || !mode.Contains("RepublishServerKey(", StringComparison.Ordinal)
+            || !mode.Contains("HasProtectedRun(", StringComparison.Ordinal)
+            || !mode.Contains("ClearSelectedLoadoutTreasure(", StringComparison.Ordinal)
+            || !mode.Contains("RefreshDuelsDeckTrayCount(", StringComparison.Ordinal)
+            || !mode.Contains("MarkRunRewardsShownAndEndSeen(", StringComparison.Ordinal)
+            || !mode.Contains("m_continueText", StringComparison.Ordinal)
+            || !deck.Contains("DuelsCardCountDisplay", StringComparison.Ordinal)
+            || !deck.Contains("pendingAbort", StringComparison.Ordinal)
+            || !vault.Contains("TraySliderIsAnimating()", StringComparison.Ordinal))
+            failures.Add("Duels UX polish pins missing (start failure recovery, settlement retry, scaling preview, reward chest/fallback, key republish, protected save guard, loadout clear, tray count refresh, atomic claim, Phone continue text, 15-card counter, deferred abort, or tray animation guard)");
+        string flushSettlement = Body(mode, "private static bool TryFlushPendingSettlement(");
+        if (!flushSettlement.Contains("bool matchedActiveFight = activeFightId == pending.FightId;", StringComparison.Ordinal)
+            || !flushSettlement.Contains("fightSettled = true;", StringComparison.Ordinal)
+            || !flushSettlement.Contains("Open(showLobby: false);", StringComparison.Ordinal))
+            failures.Add("Duels TryFlushPendingSettlement must set fightSettled on matching active fight and refresh Adventure after deferred settlement");
+        string failFight = Body(mode, "private static void FailActiveFight(");
+        if (!failFight.Contains("if (id != null) failedFightId = id;", StringComparison.Ordinal)
+            || !Body(mode, "private static void ReportFightStartFailure(").Contains("FailActiveFight();", StringComparison.Ordinal))
+            failures.Add("Duels failed-start cleanup must preserve existing failedFightId via FailActiveFight");
+        if (deck.Contains("slot.GetCount(", StringComparison.Ordinal)
+            || !deck.Contains("slot.SlotCount(", StringComparison.Ordinal))
+            failures.Add("Duels deckbuilder must use NativeClientApi.SlotCount() instead of direct slot.GetCount()");
+        string modeUpdate = Body(mode, "internal static void Update(");
+        if (!mode.Contains("internal static bool ShowingDuelsChest => chestActive && activeChestBone != null;", StringComparison.Ordinal)
+            || !mode.Contains("ResetRewardPresentation()", StringComparison.Ordinal)
+            || !mode.Contains("rewardPresentationGen++", StringComparison.Ordinal)
+            || !mode.Contains("if (gen != rewardPresentationGen) return;", StringComparison.Ordinal)
+            || !modeUpdate.Contains("else if (chestActive)", StringComparison.Ordinal)
+            || !modeUpdate.Contains("else if (activeChestDisplay == null && !boxesNow && !chestBoxesSeen && now - chestStartedAt > 12f)", StringComparison.Ordinal)
+            || !modeUpdate.Contains("else if (chestOpenedAt > 0f && !chestBoxesSeen && !boxesNow && now - chestOpenedAt > 8f)", StringComparison.Ordinal)
+            || !modeUpdate.Contains("else if (chestBoxesSeen && !boxesNow)", StringComparison.Ordinal)
+            || !modeUpdate.Contains("else if (now - chestBoxesGoneAt > 10f)", StringComparison.Ordinal)
+            || !modeUpdate.Contains("if (activeChestBone == null)", StringComparison.Ordinal)
+            || !Body(mode, "private static void AfterRewardSelected(").Contains("if (!IsDuelsAdventureActive || __instance == null) return;", StringComparison.Ordinal)
+            || !mode.Contains("profile.UnshownRunRewards(definition).Count == 0)", StringComparison.Ordinal)
+            || !mode.Contains("var primary = receipts.Count > 0 ? receipts[0] : null;", StringComparison.Ordinal))
+            failures.Add("Duels reward chest must guard the full chest lifecycle, invalidate stale callbacks, reset if bone disappears, disarm box timeout once shown, guard exit timeout, guard AfterRewardSelected, guard RunEndSeen, and present receipts one at a time");
     }
 }

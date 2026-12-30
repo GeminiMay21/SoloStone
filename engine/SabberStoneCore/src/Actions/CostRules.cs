@@ -163,6 +163,25 @@ namespace SabberStoneCore.Actions
                 aura.Update();
         }
 
+        private static readonly Dictionary<int, Action<Game, Controller, Weapon, Spell, int>> WeaponSpellManaListeners =
+            new Dictionary<int, Action<Game, Controller, Weapon, Spell, int>>();
+
+        public static void RegisterWeaponSpellManaListener(int dbfId, Action<Game, Controller, Weapon, Spell, int> listener) =>
+            WeaponSpellManaListeners[dbfId] = listener ?? throw new ArgumentNullException(nameof(listener));
+
+        internal static void OnSpellPaymentFinished(Controller controller, Spell spell)
+        {
+            if (controller == null || spell == null || WeaponSpellManaListeners.Count == 0) return;
+            if (!(controller.Hero?.Weapon is Weapon weapon) || weapon.ToBeDestroyed) return;
+            if (!WeaponSpellManaListeners.TryGetValue(weapon.Card.AssetId, out var listener)) return;
+            var query = controller.Game.HistoryFacts.Query;
+            var play = query.LatestPlay(spell.Id);
+            if (play == null) return;
+            var payment = query.Payments(query.ThisTurn).LastOrDefault(f => f.RelatedPlayId == play.PlayId);
+            if (payment == null || payment.Mana <= 0) return;
+            listener(controller.Game, controller, weapon, spell, payment.Mana);
+        }
+
         // Read-only boundary probe for fair simulations; includes overlays without enchantment actors.
         public static bool HasTurnExpiry(Game game, int endingTurn)
         {
@@ -313,11 +332,26 @@ namespace SabberStoneCore.Actions
         }
 
         private static readonly Dictionary<int, int> CardCostDivisors = new Dictionary<int, int>();
+        private static readonly Dictionary<int, (int Reduction, int Floor, Func<IPlayable, bool> Predicate)> FloorCostReductions =
+            new Dictionary<int, (int, int, Func<IPlayable, bool>)>();
+        private static readonly Dictionary<int, int> HandMinionDiscountEnchantments = new Dictionary<int, int>();
+        internal static void DeclareHandMinionDiscountEnchantment(Card playerEnchantment, int discount)
+        {
+            if (playerEnchantment == null) throw new ArgumentNullException(nameof(playerEnchantment));
+            HandMinionDiscountEnchantments[playerEnchantment.AssetId] = discount;
+        }
 
         internal static void DeclareCardCostDivisor(Card playerEnchantment, int divisor)
         {
             if (divisor < 2) throw new ArgumentOutOfRangeException(nameof(divisor));
             CardCostDivisors.Add(playerEnchantment.AssetId, divisor);
+        }
+
+        internal static void DeclareFloorCostReduction(Card playerEnchantment, int reduction, int floor, Func<IPlayable, bool> predicate = null)
+        {
+            if (reduction <= 0) throw new ArgumentOutOfRangeException(nameof(reduction));
+            if (floor < 0) throw new ArgumentOutOfRangeException(nameof(floor));
+            FloorCostReductions[playerEnchantment.AssetId] = (reduction, floor, predicate);
         }
 
         internal static int AfterExternalCostAuras(Playable source, int amount)
@@ -326,10 +360,20 @@ namespace SabberStoneCore.Actions
                 amount -= source.AppliedEnchantments?.Where(e => e.Card.Id == "TIME_030e1")
                     .Sum(e => e[GameTag.TAG_SCRIPT_DATA_NUM_1]) ?? 0;
             amount = Math.Max(0, amount - DeathwingDiscount(source));
+            if (FloorCostReductions.Count != 0 && source.Zone == source.Controller.HandZone && source.Controller.AppliedEnchantments != null)
+                foreach (var actor in source.Controller.AppliedEnchantments)
+                    if (FloorCostReductions.TryGetValue(actor.Card.AssetId, out var rule)
+                        && (rule.Predicate == null || rule.Predicate(source))
+                        && amount > rule.Floor)
+                        amount = Math.Max(rule.Floor, amount - rule.Reduction);
             if (CardCostDivisors.Count != 0 && !(source is HeroPower) && source.Controller.AppliedEnchantments != null)
                 foreach (var actor in source.Controller.AppliedEnchantments)
                     if (CardCostDivisors.TryGetValue(actor.Card.AssetId, out int divisor))
                         amount /= divisor;
+            if (source.Zone == source.Controller.HandZone && source is Minion && amount > 1 && source.Controller.AppliedEnchantments != null)
+                foreach (var actor in source.Controller.AppliedEnchantments)
+                    if (HandMinionDiscountEnchantments.TryGetValue(actor.Card.AssetId, out int handDiscount) && amount > 1)
+                        amount = Math.Max(1, amount - handDiscount);
             return amount;
         }
 

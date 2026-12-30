@@ -293,7 +293,13 @@ internal static class NativeProfileSelector
         {
             ProfileCatalog.RequestRelaunch(launch.RootProfilePath, launch.RunId, id);
             NativeCollectionStatus.FlushPendingSeen(true, true);
-            quitting = true; popup?.ShowLoading(); Application.Quit(46);
+            quitting = true; popup?.ShowLoading();
+            OfflineProbe.RequestQuit(46, reason =>
+            {
+                quitting = false;
+                popup?.Open(false);
+                ShowError("Save switch could not finish while a save or backup was still running: " + reason);
+            });
         }
         catch (Exception error) { ShowError(error.Message); }
     }
@@ -318,7 +324,14 @@ internal static class NativeProfileSelector
             }
             ProfileCatalog.RequestRelaunch(launch.RootProfilePath, launch.RunId, slot.Id);
             NativeCollectionStatus.FlushPendingSeen(true, true);
-            quitting = true; popup?.ShowLoading(); Application.Quit(46);
+            quitting = true; popup?.ShowLoading();
+            OfflineProbe.RequestQuit(46, reason =>
+            {
+                quitting = false;
+                popup?.Open(false);
+                ShowError(LocalUiText.Format("save.error.create", "Save creation/opening did not finish. Retry or choose another. {0}",
+                    SaveMenuText.Error(reason)));
+            });
         }
         catch (Exception error)
         {
@@ -380,13 +393,14 @@ internal static class NativeProfileSelector
         };
         try
         {
+            var snapshot = ProfileCatalog.ReadSnapshot(launch.RootProfilePath);
             var slots = new JsonList();
-            foreach (var row in ProfileCatalog.List(launch.RootProfilePath))
+            foreach (var row in snapshot.Slots)
                 slots.Add(new JsonNode { { "id", row.Id }, { "name", row.Name }, { "unavailable", row.Unavailable }, { "difficulty", SlotDifficulty(row.Id) } });
-            string selected = ProfileCatalog.SelectedId(launch.RootProfilePath);
+            string selected = snapshot.SelectedId;
             node["slots"] = slots; node["selectedId"] = selected;
             // What the delete rule treats as open, and that file's hash: a delete of another save must leave both alone.
-            node["openId"] = ProfileCatalog.List(launch.RootProfilePath).FirstOrDefault(row => IsOpenSave(row.Id, selected))?.Id;
+            node["openId"] = snapshot.Slots.FirstOrDefault(row => IsOpenSave(row.Id, selected))?.Id;
             node["openSha256"] = OpenProfile != null && System.IO.File.Exists(OpenProfile) ? LocalProfileBackups.Hash(System.IO.File.ReadAllBytes(OpenProfile)) : null;
             node["deleted"] = TestControlProtocol.List(ProfileCatalog.DeletedFolders(launch.RootProfilePath).Cast<object>());
         }
@@ -407,7 +421,12 @@ internal static class NativeProfileSelector
     {
         var startup = launch.Startup;
         bool bound = LocalLadder.Profile != null;
-        string saveId = bound ? ProfileCatalog.List(launch.RootProfilePath).FirstOrDefault(row => IsOpenSave(row.Id, ProfileCatalog.SelectedId(launch.RootProfilePath)))?.Id : null;
+        string saveId = null;
+        if (bound)
+        {
+            var snapshot = ProfileCatalog.ReadSnapshot(launch.RootProfilePath);
+            saveId = snapshot.Slots.FirstOrDefault(row => IsOpenSave(row.Id, snapshot.SelectedId))?.Id;
+        }
         string mode = SaveHold.Held ? "held" : startup?.Mode ?? (launch.RelaunchTargetId != null ? "relaunch" : "fixed");
         return new JsonNode {
             { "mode", mode }, { "reason", SaveHold.Held ? "client-checks" : startup?.Reason ?? (launch.RelaunchTargetId != null ? "change-profile" : "fixed-profile") },
@@ -576,8 +595,9 @@ internal sealed class NativeProfileMenu : ButtonListMenu
     private void BuildSlots(bool kit)
     {
         NativeProfileSelector.RefreshSlotDifficulties();
-        var slots = ProfileCatalog.List(NativeProfileSelector.RootProfilePath).ToArray();
-        string selected = ProfileCatalog.SelectedId(NativeProfileSelector.RootProfilePath);
+        var catalog = ProfileCatalog.ReadSnapshot(NativeProfileSelector.RootProfilePath);
+        var slots = catalog.Slots.ToArray();
+        string selected = catalog.SelectedId;
         page = ProfileMenuGeometry.ClampPage(page, slots.Length);
         foreach (var slot in slots.Skip(page * ProfileMenuGeometry.PageSize).Take(ProfileMenuGeometry.PageSize))
         {

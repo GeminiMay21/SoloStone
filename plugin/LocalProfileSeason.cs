@@ -113,8 +113,7 @@ public sealed partial class LocalProfile
             Utc = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture)
         };
         next.SeasonCashIns.Add(receipt);
-        Commit(next);
-        Backup("season");
+        Commit(next, "season");
         return SeasonCopy(receipt);
     }
 }

@@ -48,6 +48,7 @@ recipes	M	Assembly-CSharp	DeckDbfRecord	get_Description	DbfLocValue()
 recipes	M	Assembly-CSharp	DeckDbfRecord	get_Name	DbfLocValue()
 recipes	M	Assembly-CSharp	DeckDbfRecord	get_TopCardId	System.Int32()
 mode	M	Assembly-CSharp	DeckPickerTrayDisplay	Awake	*
+mode	M	Assembly-CSharp	DeckPickerTrayDisplay	Deselect	()
 mode	M	Assembly-CSharp	DeckPickerTrayDisplay	GetFormatPickerEvent	()
 mode	M	Assembly-CSharp	DeckPickerTrayDisplay	OnFormatTypePickerPopupEvent	(System.String)
 recipes	M	Assembly-CSharp	DeckTemplateDbfRecord	get_DeckId	System.Int32()
@@ -97,3 +98,7 @@ mode	T	Assembly-CSharp	SetFilterItem
 mode	T	Assembly-CSharp	SetFilterItem+ItemSelectedCallback		
 mode	T	Assembly-CSharp	SetFilterTray		
 decoration	T	Assembly-CSharp	SwitchFormatButton		
+recipes	V	Assembly-CSharp	Assets.DeckTemplate+FormatType	FT_CLASSIC	3
+mode	V	Assembly-CSharp	TAG_CARD_SET	VANILLA	1646
+mode	V	Assembly-CSharp	VisualsFormatType	VFT_CLASSIC	3
+mode	V	blizzard.bgsclient	PegasusShared.FormatType	FT_CLASSIC	3

@@ -98,16 +98,42 @@ static class Program
 
     static void SignatureCapabilities()
     {
+        var idsV2 = LocalCardPremium.SignatureCardsV2.ToArray();
+        Check(idsV2.Length == 307 && idsV2.All(id => LocalCardPremium.HasPackSignature(id, 2)), "Rule 2 pins legacy 307-card Signature set");
+        Check(!LocalCardPremium.HasPackSignature("ULD_156", 2) && !LocalCardPremium.HasPackSignature("EX1_116", 2),
+            "Rule 2 excludes newly added Wild/Classic Signatures");
         var ids = LocalCardPremium.SignatureCards.ToArray();
-        Check(ids.Length == 307 && ids.All(LocalCardPremium.HasPackSignature), "Rule 2 pins all metas' Signature union");
+        Check(ids.Length == 505 && ids.All(LocalCardPremium.HasPackSignature)
+            && idsV2.All(id => LocalCardPremium.HasPackSignature(id, 3)), "Rule 3 pins all metas' expanded Signature union");
+        foreach (string added in new[] { "ULD_156", "AT_132", "FP1_030", "LOE_011", "OG_280", "CFM_020", "DAL_422", "GIL_598", "CS2_012", "EX1_002", "EX1_012", "EX1_116", "EX1_169", "EX1_383", "EX1_606" })
+            Check(LocalCardPremium.HasPackSignature(added, 3) && LocalCardPremium.HasSignature(added, "violet-hold")
+                && LocalCardPremium.HasSignature(added, "black-empire"), "Rule 3 and mastery include " + added);
         Check(LocalCardPremium.HasPackSignature("BE_009") && !LocalCardPremium.HasSignature("BE_009", "violet-hold")
             && LocalCardPremium.HasSignature("BE_009", "black-empire"), "Pack Signature capability is independent of active meta");
+        LocalCardPremium.ValidatePackSignatures(idsV2.Reverse().Concat(idsV2), 2);
         LocalCardPremium.ValidatePackSignatures(ids.Reverse().Concat(ids));
-        foreach (var changed in new[] { ids.Skip(1), ids.Append("FUTURE_SIGNATURE") }) {
-            bool rejected = false;
-            try { LocalCardPremium.ValidatePackSignatures(changed); } catch (System.IO.InvalidDataException) { rejected = true; }
-            Check(rejected, "Changed Signature union accepted without new pack rule version");
+        foreach (var (list, version) in new[] { (idsV2, 2), (ids, 3) })
+            foreach (var changed in new[] { list.Skip(1), list.Append("FUTURE_SIGNATURE") }) {
+                bool rejected = false;
+                try { LocalCardPremium.ValidatePackSignatures(changed, version); } catch (System.IO.InvalidDataException) { rejected = true; }
+                Check(rejected, "Changed rule " + version + " Signature set accepted without new pack rule version");
+            }
+        // Verify ULD_156 (Dinotamer Brann) can drop as Signature in ULDUM packs under rule 3, never under rule 2.
+        var uldumPool = FairPackRules.Eligible("ULDUM", 3);
+        var uldumOwned = uldumPool.ToDictionary(c => c.Id, c => c.Id == "ULD_156" ? 0 : Cap(c.Id));
+        bool droppedV3 = false;
+        for (int seq = 0; seq < 500; seq++) {
+            var before = new FairPackCounters { PacksOpened = 9, PacksSinceLegendary = 9, PacksSinceEpic = 0 };
+            var drawV3 = FairPackRules.Generate("ULDUM", 3, Seed, seq, before, id => uldumOwned[id]);
+            var drawV2 = FairPackRules.Generate("ULDUM", 2, Seed, seq, before, id => uldumOwned[id]);
+            Check(Receipt(drawV3) == Receipt(drawV2), "Rule 3 preserves rule 2 identity and counters in ULDUM");
+            for (int slot = 0; slot < 5; slot++) {
+                if (drawV2.CardIds[slot] == "ULD_156") Check(drawV2.Premiums[slot] != 3, "Rule 2 must never roll ULD_156 Signature");
+                if (drawV3.CardIds[slot] == "ULD_156" && drawV3.Premiums[slot] == 3) droppedV3 = true;
+            }
+            if (droppedV3) break;
         }
+        Check(droppedV3, "ULD_156 must be able to drop as Signature in ULDUM packs under rule 3");
     }
 
     static void Manifest()
@@ -128,9 +154,18 @@ static class Program
         Check(FairPackRules.NewestSet == policy.NewestSet && FairPackRules.NewestSet == "ESCAPEFROM_VIOLET_HOLD", "Newest reward set comes from real pool");
         Check(!FairPackRules.IsKnown(null) && !FairPackRules.IsKnown("standard"), "Exact type identity");
         Check(FairPackRules.WildExpansionPackTypes.SequenceEqual(new[] {
+            "SPACE", "ISLAND_VACATION", "WONDERS", "WHIZBANGS_WORKSHOP", "WILD_WEST", "TITANS",
+            "BATTLE_OF_THE_BANDS", "RETURN_OF_THE_LICH_KING", "REVENDRETH", "THE_SUNKEN_CITY",
+            "ALTERAC_VALLEY", "STORMWIND", "THE_BARRENS", "DARKMOON_FAIRE", "SCHOLOMANCE",
             "BLACK_TEMPLE", "DRAGONS", "ULDUM", "DALARAN", "TROLL", "BOOMSDAY", "GILNEAS",
             "LOOTAPALOOZA", "ICECROWN", "UNGORO", "GANGS", "OG", "TGT", "GVG"
         }), "Wild expansion pack types appear newest to oldest");
+        var faire = FairPackRules.Eligible("DARKMOON_FAIRE", FairPackRules.RuleVersion, 16);
+        Check(faire.Count == 170 && faire.Count(c => c.Id.StartsWith("YOP_")) == 35
+            && faire.Count(c => c.Id == "DMF_002") == 1 && faire.All(c => (int)c.Set == 1466),
+            "Darkmoon pool includes Races and exactly one Wave 6 N'Zoth");
+        Check(!FairPackRules.HasWildPoolVersion("DARKMOON_FAIRE", 15)
+            && FairPackRules.NativeBoosterId("DARKMOON_FAIRE") == 616, "Darkmoon pack boundary");
         foreach (string exp in FairPackRules.WildExpansionPackTypes)
         {
             var expPool = FairPackRules.Eligible(exp, FairPackRules.RuleVersion);
@@ -149,6 +184,11 @@ static class Program
         }
         Check(FairPackRules.Eligible("GVG", FairPackRules.RuleVersion, 9).Count < FairPackRules.Eligible("GVG", FairPackRules.RuleVersion, 10).Count,
             "GVG Wave 10 pool strictly grows over Wave 9");
+        Check(FairPackRules.HasWildPoolVersion("SCHOLOMANCE", 11) && !FairPackRules.HasWildPoolVersion("SCHOLOMANCE", 10),
+            "SCHOLOMANCE pack becomes formable in Wave 11");
+        foreach (string exp in new[] { "WILD_WEST", "TITANS", "RETURN_OF_THE_LICH_KING" })
+            Check(FairPackRules.HasWildPoolVersion(exp, 28) && !FairPackRules.HasWildPoolVersion(exp, 27),
+                exp + " pack becomes formable in Wave 28");
         var union = types.Skip(1).SelectMany(t => FairPackRules.Eligible(t, 1)).Select(c => c.Id).Order().ToArray();
         Check(union.SequenceEqual(FairPackRules.Eligible("STANDARD", 1).Select(c => c.Id)), "Standard union");
         foreach (string type in types.Skip(1))
@@ -244,7 +284,7 @@ static class Program
     static void Boundaries()
     {
         Reject(() => FairPackRules.Eligible("LEGACY", 1));
-        Reject(() => FairPackRules.Eligible("STANDARD", 3));
+        Reject(() => FairPackRules.Eligible("STANDARD", FairPackRules.RuleVersion + 1));
         Reject(() => FairPackRules.NativeBoosterId("unknown"));
         Reject(() => FairPackRules.Generate("STANDARD", 1, 0, -1, new(), _ => 0));
         Reject(() => FairPackRules.Generate("STANDARD", 1, 0, 0, null!, _ => 0));
@@ -318,10 +358,18 @@ static class Program
         for (int i = 0; i < packs; i++)
         {
             var before = counters;
-            var draw = FairPackRules.Generate(type, 2, Seed, i, before, id => counts[id]);
+            var draw = FairPackRules.Generate(type, 3, Seed, i, before, id => counts[id]);
+            var rule2 = FairPackRules.Generate(type, 2, Seed, i, before, id => counts[id]);
             var normal = FairPackRules.Generate(type, 1, Seed, i, before, id => counts[id]);
-            Check(Receipt(draw) == Receipt(normal) && normal.Premiums.All(p => p == 0), "Rule 2 preserves rule 1 identity and counters");
-            if (i < 100) Check(draw.Premiums.SequenceEqual(FairPackRules.Generate(type, 2, Seed, i, before, id => counts[id]).Premiums), "Deterministic quality replay");
+            Check(Receipt(draw) == Receipt(normal) && normal.Premiums.All(p => p == 0), "Rule 3 preserves rule 1 identity and counters");
+            if (!FairPackRules.IsWildPackType(type))
+                Check(Receipt(draw) == Receipt(rule2) && draw.Premiums.SequenceEqual(rule2.Premiums), "Rule 3 preserves rule 2 premiums in non-Wild pool " + type);
+            else
+                Check(Receipt(draw) == Receipt(rule2) && Enumerable.Range(0, 5).All(slot =>
+                    draw.Premiums[slot] == rule2.Premiums[slot]
+                    || (!LocalCardPremium.HasPackSignature(draw.CardIds[slot], 2) && LocalCardPremium.HasPackSignature(draw.CardIds[slot], 3))),
+                    "Wild rule 3 only changes premiums on newly enabled Signature cards");
+            if (i < 100) Check(draw.Premiums.SequenceEqual(FairPackRules.Generate(type, 3, Seed, i, before, id => counts[id]).Premiums), "Deterministic quality replay");
             var exhausted = FairPackRules.Generate(type, 1, Seed, i, before, Cap);
             Check(draw.CardIds.Count == 5 && draw.CardIds.All(pool.ContainsKey), "Five eligible cards");
             Check(draw.CardIds.Select(id => pool[id].Rarity).SequenceEqual(exhausted.CardIds.Select(id => pool[id].Rarity)), "Protection must never alter rarity");

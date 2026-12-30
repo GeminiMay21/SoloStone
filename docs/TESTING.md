@@ -110,7 +110,12 @@ minutes on a fast Mac (`engine-proof`, 5 to 6 minutes, and `launcher`, about 5 i
 GitHub runs the same suites with `python3 tests/run.py --ci` on every push to `main`, on every pull request, and when a
 maintainer starts it by hand ([tests.yml](../.github/workflows/tests.yml)). With `--ci` the runner leaves the `client`
 tier out and **a skipped suite fails the run**, so a whole suite cannot silently stop running in CI. (A suite can still
-skip single checks inside itself, as `launcher` does without a client; those show in its own output.)
+skip single checks inside itself, as `launcher` does without a client; those show in its own output.) The
+`macos-launcher` job, which builds the native macOS launcher on a real macOS host, is the one exception: on pull
+requests it runs only when `installer/`, the shared plugin binding files it compiles (`plugin/ClientBindingRows.cs`,
+`plugin/*-bindings.txt`), `global.json`, `tests/run.py`, or `.github/workflows/tests.yml` change (the `launcher` and
+`launcher-macos` suites themselves run on Ubuntu for every full PR), and it always runs on pushes to `main` and on
+manual dispatch.
 
 Three checks in the `ci` tier read your client's own library, so they skip on a machine without one and run on a machine
 with one (see "The client tier"): the pinned section-loader code of the native shop (`shop`), the pinned sideboard tag
@@ -195,7 +200,7 @@ compiled hooks against your client. That needs `references/bepinex/BepInEx.dll` 
 | `progression-standard-batches` | The Standard test loaners and batch manifests against the client's card export (about 14,000 checks). `client` tier: it needs `data/carddb/<build>/cards.json.gz` and `set-overrides.json`, built from your client and never committed, and is skipped without them. It needs no client library |
 | `shop` | The native shop: catalogue, purchases, deck tiles and art maths |
 | `native-match-logic` | The native match checks that need no client: the opponent turn runner, presentation and memory, rematch, the quest bot, 36 showcase games, fair-view privacy, coin-flip control, debug scenario lane paths and files, the match event log budget, NPC pet seats and the controller admission invariant. Slices: `--npc-runner-only`, `--npc-presentation-only`, `--rematch-only`, `--quests-only`, `--showcase-only`, `--npc-pets-only`, `--coin-flip-only`, `--debug-scenario-only`, `--fair-view-only`, `--match-event-log-only`, `--controller-admission-only`, `--hero-replacement-only`; any other argument fails |
-| `native-bindings-logic` | Plugin logic that needs no client: the crafting, matchmaking, rank, home, strings and status-routine hooks (built from extracts of the plugin sources), and the plugin source-text pins (achievement toast, reward UI, format lock and Dungeon Run screen code must contain, or must not contain, given text), and the deck tracker's size and scroll maths (`plugin/TrackerSizing.cs`). The tracker's mouse handling (resize handle, minimize button, wheel) is IMGUI glue that no suite runs: it needs a live look, and a plain IMGUI overlay cannot stop the game reading the same click or wheel through its own input |
+| `native-bindings-logic` | Plugin logic that needs no client: the crafting, matchmaking, rank, home, strings and status-routine hooks (built from extracts of the plugin sources), and the plugin source-text pins (achievement toast, reward UI, format lock and Dungeon Run screen code must contain, or must not contain, given text), the client enum lookup by name (`plugin/ClientEnum.cs`, and a pin that no plugin source bakes in an `Option` number), and the deck tracker's size and scroll maths (`plugin/TrackerSizing.cs`). The tracker's mouse handling (resize handle, minimize button, wheel) is IMGUI glue that no suite runs: it needs a live look, and a plain IMGUI overlay cannot stop the game reading the same click or wheel through its own input |
 | `fx-harmony` | The effect patches applied by the real Harmony library under Mono. Needs `mono` |
 | `fire-fx-scene` | The fire effect scene helper |
 | `test-control` | Board trace request validation and per-frame sampling with stand-in game objects: both sides, slots/tags/positions, replacement, frame windows, errors and response bounds. Needs no client |
@@ -217,7 +222,7 @@ These suites compile or load your client's libraries. Run one with `python3 test
 
 | Suite | What it covers |
 |---|---|
-| `native-bindings` | The plugin's bindings: every client method it patches exists in your client libraries, the built plugin's references, the pack hook IL, and the Dungeon Run screen (its client contracts, and its own intermediate code: how the scene reaches the run screen, when Back answers, that Retire saves first). Its client-free checks are in `native-bindings-logic` |
+| `native-bindings` | The plugin's bindings: every client method it patches exists in your client libraries, the built plugin's references, the client options it looks up by name, the pack hook IL, and the Dungeon Run screen (its client contracts, and its own intermediate code: how the scene reaches the run screen, when Back answers, that Retire saves first). Its client-free checks are in `native-bindings-logic` |
 | `native-match` | The native match: plugin match logic on recorded games, and the recipe editor of the built plugin. Its checks that need no client run in `native-match-logic` |
 | `transport-invariants` | Engine-to-client transport: invariants over recorded and random games. It is the longest suite (about 50 minutes on a fast Mac) |
 
@@ -243,6 +248,11 @@ compared with the export, exactly as before; without it, the run prints one `SKI
 comparison and a `SKIPPED n x ...` total at the end. The comparisons that need the client itself (the independent pool derivation,
 hero powers) are skipped in `engine-proof` even when the export is there, and run in `engine-proof-client`. Nothing is skipped silently. The client half builds with
 `-p:ClientTransport=true`, which defines `CLIENT_TRANSPORT`, adds the client's libraries and links the plugin's native match.
+
+### Writing deterministic engine proofs
+
+- Always pass `RandomSeed` in every `new GameConfig { ... }` under `tests/engine-proof/` (enforced in CI by `SeededGameConfigSourceCheck`).
+- When asserting cards added to hand by random or spell-generating effects, diff entities by identity (`var before = hand.ToHashSet(); var added = hand.Where(c => !before.Contains(c));`) rather than `Skip(handBefore)` or `Last()`: Shatter spells split into two halves (tagged `(GameTag)4240 == 1`) inserted at opposite ends of the hand (`index 0` and the end).
 
 ### Wild card proofs
 

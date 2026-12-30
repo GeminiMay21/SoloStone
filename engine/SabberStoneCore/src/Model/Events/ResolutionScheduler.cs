@@ -53,6 +53,7 @@ namespace SabberStoneCore.Model.Events
         public long ValidationDivergences { get; private set; }
         private List<EffectFrame> _effects;
         public bool HasSuspendedEffect => _effects != null && _effects.Count != 0 && _effects[_effects.Count - 1].DecisionId != 0;
+        public int SuspendedStep => SuspendedEffect?.NextStep ?? 0;
         internal EffectFrame SuspendedEffect => HasSuspendedEffect ? _effects[_effects.Count - 1] : null;
         internal System.Collections.Generic.IEnumerable<EffectFrame> EffectFrames => _effects ?? Enumerable.Empty<EffectFrame>();
         internal EffectFrame CurrentEffect => _effects != null && _effects.Count != 0 ? _effects[_effects.Count - 1] : null;
@@ -171,7 +172,7 @@ namespace SabberStoneCore.Model.Events
                     var frame = SuspendedEffect;
                     var choice = controller.Choice;
                     bool ordered = EffectFrameRecipes.Resolve(frame.RecipeKey)[frame.NextStep - 1]
-                        is SelectEntityThenContinueTask selector && selector.Spec != null;
+                        is SelectEntityThenContinueTask selector && selector.Spec != null && !selector.Spec.RandomizeAutomatic;
                     ResumeEffect(game, ordered && controller[Actions.AutoPlayRules.Active] == 0
                         ? choice.Choices[0] : choice.Choices.Choose(game.Random));
                 }
@@ -210,8 +211,8 @@ namespace SabberStoneCore.Model.Events
             if (step is DiscoverEntitiesWithDarkGiftThenContinueTask)
             {
                 var chosen = game.IdEntityDic[selected];
-                Actions.Generic.Draw(game.ControllerById(frame.ControllerId), chosen);
-                DarkGifts.ResolveSweetDreams(chosen);
+                chosen = Actions.Generic.Draw(game.ControllerById(frame.ControllerId), chosen);
+                if (chosen != null) DarkGifts.ResolveSweetDreams(chosen);
             }
             frame.Choose(game, selected);
             if (repeat) frame.NextStep--;

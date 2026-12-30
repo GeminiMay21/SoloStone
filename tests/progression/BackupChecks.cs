@@ -106,14 +106,32 @@ internal static class BackupChecks
             Test("post-swap hash failure reports replaced profile and pre-restore ID", () => RestoreFault(root, true));
             Test("requests consume before restore and refuse stale hash, mtime or failed consumption", () => StaleRequests(root));
             Test("request explicit/latest success, refusal consumption, IO failure and no throws", () => Requests(root));
+            Test("corrupted pre-restore backup fails closed and leaves live profile untouched", () => RestoreCorruptPreRestore(root));
+            Test("a save, a restore and the save list outlast another program holding the file for a moment", () => HeldForAMoment(root));
+            Test("a file that stays held fails the save, keeps the old one and lets the next save through", () => HeldForGood(root));
+            Test("dispose timeout keeps profile registered, finalizes once, backs up and releases lease", () => DisposeTimeoutDrain(root));
+            Test("quit drain waits through purchase backup enqueue before releasing", () => BackupEnqueueRace(root));
+            Test("synchronous purchase holds lease through concurrent Dispose and rejects post-dispose commits", () => SyncDisposeReservation(root));
+            Test("non-purchase commit keeps lock held through backup enqueue on concurrent Dispose", () => NonPurchaseBackupEnqueueRace(root));
+            Test("worker started after Dispose self-finalizes, backs up and releases lease without polling", () => DelayedWorkerRegistration(root));
+            Test("stale snapshot and concurrent CommitChange cannot overwrite an async purchase", () => StaleSnapshotInterleaving(root));
+            Test("startup backup runs off main thread when BackgroundAutomatic is enabled", () => BackgroundStartupBackup(root));
+            Test("deferred quit gate retries exit code 46, blocks on drain errors and expires cleanly", DeferredQuitGateTests);
             Console.WriteLine("PASS backups total: " + passed + " checks");
         }
         finally
         {
             LocalProfileBackups.FaultHook = null;
             LocalProfile.CommitFaultHook = null;
+            SaveFile.SwapHook = null;
+            LocalProfile.BeforePurchaseBackupHook = null;
+            LocalProfile.BeforeCommitBackupHook = null;
+            LocalProfile.BeforeStartPurchaseWorkerHook = null;
+            LocalProfile.BeforeCommitReserveHook = null;
             LocalProfileBackups.Log = null;
             LocalProfileBackups.BackgroundMatchBackups = false;
+            LocalProfileBackups.BackgroundAutomatic = false;
+            LocalProfile.CommitDrainWaitMilliseconds = 15000;
             LocalProfileBackups.UtcNow = () => DateTime.UtcNow;
         }
     }
@@ -220,7 +238,578 @@ internal static class BackupChecks
             LocalProfileBackups.FaultHook = null;
             LocalProfileBackups.Log = null;
             LocalProfileBackups.BackgroundMatchBackups = false;
+            LocalProfileBackups.BackgroundAutomatic = false;
         }
+
+        // BackgroundAutomatic routes pack backups off the calling thread using pre-serialized commit bytes in FIFO order.
+        string autoPath = ProfilePath(root, "background-auto"); Seed(autoPath);
+        var autoEntered = new ManualResetEventSlim();
+        var autoRelease = new ManualResetEventSlim();
+        try
+        {
+            using (var auto = new LocalProfile(autoPath))
+            {
+                LocalProfileBackups.BackgroundAutomatic = true;
+                LocalProfileBackups.FaultHook = stage => { if (stage == "data-written") { autoEntered.Set(); autoRelease.Wait(10000); } };
+                int initialCount = LocalProfileBackups.List(autoPath).Count;
+                auto.OpenPack(FairPackRules.Legacy);
+                Check(autoEntered.Wait(10000), "OpenPack did not route its backup to the worker under BackgroundAutomatic");
+                Check(LocalProfileBackups.List(autoPath).Count == initialCount, "OpenPack waited for its backup");
+                byte[] afterPack = File.ReadAllBytes(autoPath);
+                autoRelease.Set();
+                Check(LocalProfileBackups.WaitForBackground(), "BackgroundAutomatic backup did not drain");
+                var latest = LocalProfileBackups.List(autoPath)[0];
+                Check(latest.Reason == "pack" && latest.Sha256 == LocalProfileBackups.Hash(afterPack),
+                    "BackgroundAutomatic pack backup lost pre-serialized commit bytes");
+            }
+        }
+        finally
+        {
+            autoRelease.Set();
+            LocalProfileBackups.FaultHook = null;
+            LocalProfileBackups.BackgroundAutomatic = false;
+        }
+
+        // Corrupted newly published pair (at manifest-written) must not count toward retention or evict a valid backup.
+        string corruptPath = ProfilePath(root, "corrupt-published"); Seed(corruptPath);
+        var ids = new List<string>();
+        for (int i = 0; i < 10; i++)
+        {
+            var d = Read(corruptPath); d.GoldBalance++; Write(corruptPath, d);
+            ids.Add(LocalProfileBackups.Create(corruptPath, File.ReadAllBytes(corruptPath), "match", LocalProfile.SaveVersion));
+        }
+        string oldestValid = ids[0];
+        var nextData = Read(corruptPath); nextData.GoldBalance++; Write(corruptPath, nextData);
+        try
+        {
+            LocalProfileBackups.FaultHook = stage => {
+                if (stage == "data-renamed")
+                {
+                    foreach (string xml in Directory.GetFiles(DirectoryFor(corruptPath), "*.xml"))
+                        if (!ids.Contains(Path.GetFileNameWithoutExtension(xml))) File.WriteAllText(xml, "corrupt");
+                }
+            };
+            bool threw = false;
+            try { LocalProfileBackups.Create(corruptPath, File.ReadAllBytes(corruptPath), "match", LocalProfile.SaveVersion); }
+            catch (InvalidOperationException) { threw = true; }
+            Check(threw, "Corrupted newly published backup did not fail verification");
+        }
+        finally { LocalProfileBackups.FaultHook = null; }
+        Check(LocalProfileBackups.List(corruptPath).Any(entry => entry.Id == oldestValid),
+            "Corrupted newly published backup evicted an existing valid backup");
+    }
+
+    static void RestoreCorruptPreRestore(string root)
+    {
+        string path = ProfilePath(root, "restore-corrupt-pre-restore"); Seed(path);
+        byte[] backupA = File.ReadAllBytes(path);
+        string idA = LocalProfileBackups.Create(path, backupA, "match", LocalProfile.SaveVersion);
+        var changed = Read(path); changed.GoldBalance += 250; Write(path, changed);
+        byte[] liveBefore = File.ReadAllBytes(path);
+        try
+        {
+            LocalProfileBackups.FaultHook = stage =>
+            {
+                if (stage != "data-renamed") return;
+                foreach (string xml in Directory.GetFiles(DirectoryFor(path), "*.xml"))
+                    if (Path.GetFileNameWithoutExtension(xml) != idA) File.WriteAllText(xml, "corrupt");
+            };
+            bool threw = false;
+            try { LocalProfileBackups.Restore(path, idA); }
+            catch (Exception error) when (error is InvalidOperationException || error is IOException) { threw = true; }
+            Check(threw, "Restore succeeded despite corrupted pre-restore backup");
+        }
+        finally { LocalProfileBackups.FaultHook = null; }
+        Check(File.ReadAllBytes(path).SequenceEqual(liveBefore), "Corrupted pre-restore backup modified live profile bytes");
+    }
+
+    // Holds the file the way an antivirus scan does and lets go before the third try. Only Windows refuses to replace a held
+    // file, so elsewhere the hook refuses the first two tries itself.
+    static void WhileHeld(string path, Action save)
+    {
+        using var scan = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        int last = -1;
+        SaveFile.SwapHook = attempt =>
+        {
+            last = attempt;
+            if (attempt == 2) scan.Dispose();
+            else if (attempt < 2 && !OperatingSystem.IsWindows()) throw new IOException("held");
+        };
+        try { save(); }
+        finally { SaveFile.SwapHook = null; }
+        Check(last == 2, "Save did not finish on the first try after the file was free: " + last);
+    }
+
+    static void HeldForAMoment(string root)
+    {
+        string path = ProfilePath(root, "held-moment"); Seed(path);
+        string id = LocalProfileBackups.Create(path, File.ReadAllBytes(path), "startup", LocalProfile.SaveVersion);
+        using (var profile = new LocalProfile(path))
+            WhileHeld(path, () => profile.CreateDraft("Held", "HERO_08"));
+        Check(Read(path).CustomDecks.Any(deck => deck.Name == "Held"), "Deck created while the save was held is not on disk");
+
+        WhileHeld(path, () => LocalProfileBackups.Restore(path, id));
+        Check(Read(path).CustomDecks.All(deck => deck.Name != "Held"), "Restore while the save was held did not bring the backup back");
+
+        string catalogRoot = Path.Combine(root, "backup-held-catalog"); Directory.CreateDirectory(catalogRoot);
+        string legacy = Path.Combine(catalogRoot, "profile.xml");
+        var first = ProfileCatalog.Create(legacy, "First", new ProfileOptions());
+        var second = ProfileCatalog.Create(legacy, "Second", new ProfileOptions());
+        string other = ProfileCatalog.SelectedId(legacy) == first.Id ? second.Id : first.Id;
+        WhileHeld(Path.Combine(catalogRoot, "profiles.xml"), () => ProfileCatalog.CommitSelection(legacy, other));
+        Check(ProfileCatalog.SelectedId(legacy) == other, "Selection made while the save list was held was lost");
+    }
+
+    static void HeldForGood(string root)
+    {
+        string path = ProfilePath(root, "held-good"); Seed(path);
+        using var profile = new LocalProfile(path);
+        byte[] before = File.ReadAllBytes(path);
+        SaveFile.SwapHook = _ => throw new IOException("still held");
+        try { Check(Reject(() => profile.CreateDraft("Refused", "HERO_08")) == "still held", "Held save lost its own error"); }
+        finally { SaveFile.SwapHook = null; }
+        Check(File.ReadAllBytes(path).SequenceEqual(before) && !File.Exists(path + ".tmp"), "Refused save changed the profile or left its temporary file");
+        profile.CreateDraft("Next", "HERO_08");
+        Check(Read(path).CustomDecks.Any(deck => deck.Name == "Next"), "Save after a refused one did not reach the disk");
+    }
+
+    static void DisposeTimeoutDrain(string root)
+    {
+        string path = ProfilePath(root, "dispose-timeout-drain"); Seed(path);
+        var entered = new System.Threading.ManualResetEventSlim(false);
+        var release = new System.Threading.ManualResetEventSlim(false);
+        int previousDrain = LocalProfile.CommitDrainWaitMilliseconds;
+        bool previousBg = LocalProfileBackups.BackgroundAutomatic;
+        LocalProfile.CommitDrainWaitMilliseconds = 50;
+        LocalProfileBackups.BackgroundAutomatic = true;
+        try
+        {
+            var profile = new LocalProfile(path);
+            int goldBefore = profile.Gold;
+            var prepared = profile.PreparePurchase("pack-standard", 1, 100, "dispose-timeout-buy");
+            LocalProfile.CommitFaultHook = phase =>
+            {
+                if (phase != "replace") return;
+                entered.Set();
+                release.Wait(TimeSpan.FromSeconds(10));
+            };
+            var commitTask = profile.BeginPreparedPurchaseCommit(prepared);
+            Check(entered.Wait(TimeSpan.FromSeconds(5)), "Async commit worker never reached replace hook");
+            profile.Dispose();
+            Check(LocalProfile.HasAnyPendingCommit, "Dispose timeout unregistered profile while commit was active");
+            bool locked = false;
+            try { using (new FileStream(path + ".lock", FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { } }
+            catch (IOException) { locked = true; }
+            Check(locked, "Dispose timeout released lock lease while commit was active");
+            release.Set();
+            Check(commitTask.Wait(TimeSpan.FromSeconds(10)), "Blocked async commit worker did not finish");
+            Check(LocalProfile.WaitForAllPendingCommits(10000), "Pending commit did not drain after unblocking");
+            Check(LocalProfileBackups.WaitForBackground(), "Purchase backup did not drain after Dispose continuation");
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (LocalProfile.HasAnyPendingCommit && DateTime.UtcNow < deadline) System.Threading.Thread.Sleep(10);
+            Check(!LocalProfile.HasAnyPendingCommit, "Profile remained registered after commit and backup completed");
+            deadline = DateTime.UtcNow.AddSeconds(5);
+            while (DateTime.UtcNow < deadline)
+            {
+                try { using (new FileStream(path + ".lock", FileMode.Open, FileAccess.ReadWrite, FileShare.None)) break; }
+                catch (IOException) { System.Threading.Thread.Sleep(10); }
+            }
+            Check(LocalProfileBackups.List(path).Any(entry => entry.Reason == "purchase"),
+                "Dispose timeout continuation did not enqueue purchase backup");
+            using (var reopened = new LocalProfile(path))
+                Check(reopened.Gold == goldBefore - 100 && reopened.Purchases.Count == 1,
+                    "Dispose timeout continuation did not finalize purchase once");
+        }
+        finally
+        {
+            release.Set();
+            LocalProfile.CommitFaultHook = null;
+            LocalProfile.CommitDrainWaitMilliseconds = previousDrain;
+            LocalProfileBackups.BackgroundAutomatic = previousBg;
+        }
+    }
+
+    static void BackupEnqueueRace(string root)
+    {
+        string path = ProfilePath(root, "backup-enqueue-race"); Seed(path);
+        var entered = new System.Threading.ManualResetEventSlim(false);
+        var release = new System.Threading.ManualResetEventSlim(false);
+        var backupEntered = new System.Threading.ManualResetEventSlim(false);
+        var backupRelease = new System.Threading.ManualResetEventSlim(false);
+        bool previousBg = LocalProfileBackups.BackgroundAutomatic;
+        int previousDrain = LocalProfile.CommitDrainWaitMilliseconds;
+        LocalProfileBackups.BackgroundAutomatic = true;
+        LocalProfile.CommitDrainWaitMilliseconds = 50;
+        try
+        {
+            var profile = new LocalProfile(path);
+            var prepared = profile.PreparePurchase("pack-standard", 1, 100, "enqueue-race-buy");
+            var commitTask = profile.BeginPreparedPurchaseCommit(prepared);
+            Check(commitTask.Wait(10000), "Commit worker did not complete before enqueue race test");
+            LocalProfile.BeforePurchaseBackupHook = () =>
+            {
+                entered.Set();
+                release.Wait(TimeSpan.FromSeconds(10));
+            };
+            LocalProfileBackups.FaultHook = stage =>
+            {
+                if (stage != "data-written") return;
+                backupEntered.Set();
+                backupRelease.Wait(TimeSpan.FromSeconds(10));
+            };
+            var finalizer = System.Threading.Tasks.Task.Run(() => profile.CompletePreparedPurchase(prepared, commitTask.Result));
+            Check(entered.Wait(TimeSpan.FromSeconds(5)), "Finalizer never reached BeforePurchaseBackupHook");
+            // Concurrent timed-out Dispose must lose the prepared.Finalized race without unregistering or releasing the lease.
+            profile.Dispose();
+            System.Threading.Thread.Sleep(50);
+            Check(LocalProfile.HasAnyPendingCommit, "HasAnyPendingCommit dropped before purchase backup enqueue");
+            Check(!LocalProfile.WaitForAllPendingCommits(50), "Quit drain allowed exit before purchase backup was enqueued");
+            bool locked = false;
+            try { using (new FileStream(path + ".lock", FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { } }
+            catch (IOException) { locked = true; }
+            Check(locked, "Dispose timeout continuation released lock lease before winning finalizer enqueued backup");
+            release.Set();
+            Check(finalizer.Wait(10000), "Finalizer did not finish after releasing backup hook");
+            Check(LocalProfile.WaitForAllPendingCommits(10000), "Quit drain did not complete after backup enqueue");
+            Check(backupEntered.Wait(TimeSpan.FromSeconds(5)), "Background backup worker never reached data-written");
+            bool lockedDuringBackup = false;
+            try { using (new FileStream(path + ".lock", FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { } }
+            catch (IOException) { lockedDuringBackup = true; }
+            Check(lockedDuringBackup, "Lock lease released while background backup write was still active");
+            backupRelease.Set();
+            Check(LocalProfileBackups.WaitForBackground(), "Enqueued purchase backup did not drain");
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (LocalProfile.HasAnyPendingCommit && DateTime.UtcNow < deadline) System.Threading.Thread.Sleep(10);
+            Check(!LocalProfile.HasAnyPendingCommit, "Profile remained registered after backup enqueue race completed");
+            deadline = DateTime.UtcNow.AddSeconds(5);
+            bool unlocked = false;
+            while (DateTime.UtcNow < deadline)
+            {
+                try { using (new FileStream(path + ".lock", FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { unlocked = true; break; } }
+                catch (IOException) { System.Threading.Thread.Sleep(10); }
+            }
+            Check(unlocked, "Profile lock lease was not released after backup enqueue race completed");
+            Check(LocalProfileBackups.List(path).Any(entry => entry.Reason == "purchase"), "Purchase backup missing after enqueue race test");
+        }
+        finally
+        {
+            release.Set();
+            backupRelease.Set();
+            LocalProfileBackups.FaultHook = null;
+            LocalProfile.BeforePurchaseBackupHook = null;
+            LocalProfile.CommitDrainWaitMilliseconds = previousDrain;
+            LocalProfileBackups.BackgroundAutomatic = previousBg;
+        }
+    }
+
+    static void SyncDisposeReservation(string root)
+    {
+        string path = ProfilePath(root, "sync-dispose-reservation"); Seed(path);
+        var entered = new System.Threading.ManualResetEventSlim(false);
+        var release = new System.Threading.ManualResetEventSlim(false);
+        int previousDrain = LocalProfile.CommitDrainWaitMilliseconds;
+        LocalProfile.CommitDrainWaitMilliseconds = 50;
+        try
+        {
+            var profile = new LocalProfile(path);
+            LocalProfile.CommitFaultHook = phase =>
+            {
+                if (phase != "replace") return;
+                entered.Set();
+                release.Wait(TimeSpan.FromSeconds(10));
+            };
+            var syncPurchase = System.Threading.Tasks.Task.Run(() => profile.Purchase("pack-standard", 1, 100, "sync-dispose-buy"));
+            Check(entered.Wait(TimeSpan.FromSeconds(5)), "Synchronous purchase never reached replace hook");
+            profile.Dispose();
+            System.Threading.Thread.Sleep(50);
+            Check(LocalProfile.HasAnyPendingCommit, "Dispose dropped reservation while synchronous purchase was active");
+            bool locked = false;
+            try { using (new FileStream(path + ".lock", FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { } }
+            catch (IOException) { locked = true; }
+            Check(locked, "Dispose released lock lease while synchronous purchase was writing");
+            bool rejectedPrepare = false, rejectedCommit = false;
+            try { profile.PreparePurchase("pack-standard", 1, 100, "after-dispose-buy"); }
+            catch (ObjectDisposedException) { rejectedPrepare = true; }
+            try { profile.CommitChange(next => true); }
+            catch (ObjectDisposedException) { rejectedCommit = true; }
+            Check(rejectedPrepare && rejectedCommit, "New commit reservations were allowed after Dispose started");
+            release.Set();
+            Check(syncPurchase.Wait(10000), "Blocked synchronous purchase did not finish");
+            Check(LocalProfile.WaitForAllPendingCommits(10000), "Sync purchase reservation did not drain");
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (LocalProfile.HasAnyPendingCommit && DateTime.UtcNow < deadline) System.Threading.Thread.Sleep(10);
+            Check(!LocalProfile.HasAnyPendingCommit, "Profile remained registered after sync purchase completed");
+            deadline = DateTime.UtcNow.AddSeconds(5);
+            bool unlocked = false;
+            while (DateTime.UtcNow < deadline)
+            {
+                try { using (new FileStream(path + ".lock", FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { unlocked = true; break; } }
+                catch (IOException) { System.Threading.Thread.Sleep(10); }
+            }
+            Check(unlocked, "Lock lease was not released after sync purchase completed");
+        }
+        finally
+        {
+            release.Set();
+            LocalProfile.CommitFaultHook = null;
+            LocalProfile.CommitDrainWaitMilliseconds = previousDrain;
+        }
+    }
+
+    static void NonPurchaseBackupEnqueueRace(string root)
+    {
+        string path = ProfilePath(root, "non-purchase-enqueue-race"); Seed(path);
+        var entered = new System.Threading.ManualResetEventSlim(false);
+        var release = new System.Threading.ManualResetEventSlim(false);
+        bool previousBg = LocalProfileBackups.BackgroundAutomatic;
+        int previousDrain = LocalProfile.CommitDrainWaitMilliseconds;
+        LocalProfileBackups.BackgroundAutomatic = true;
+        LocalProfile.CommitDrainWaitMilliseconds = 50;
+        try
+        {
+            var profile = new LocalProfile(path);
+            var pending = profile.Begin("mage", "warrior", 1);
+            LocalProfile.BeforeCommitBackupHook = reason =>
+            {
+                if (reason != "match") return;
+                entered.Set();
+                release.Wait(TimeSpan.FromSeconds(10));
+            };
+            var settleTask = System.Threading.Tasks.Task.Run(() => profile.Settle(pending.Id, "Won", 12, false));
+            Check(entered.Wait(TimeSpan.FromSeconds(5)), "Match settle never reached BeforeCommitBackupHook");
+            profile.Dispose();
+            System.Threading.Thread.Sleep(50);
+            Check(LocalProfile.HasAnyPendingCommit, "HasAnyPendingCommit dropped before match backup enqueue");
+            Check(!LocalProfile.WaitForAllPendingCommits(50), "Quit drain allowed exit before match backup was enqueued");
+            bool locked = false;
+            try { using (new FileStream(path + ".lock", FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { } }
+            catch (IOException) { locked = true; }
+            Check(locked, "Lock lease released before match backup was enqueued");
+            release.Set();
+            Check(settleTask.Wait(10000), "Match settle did not finish after releasing hook");
+            Check(LocalProfile.WaitForAllPendingCommits(10000), "Quit drain did not complete after match backup enqueue");
+            Check(LocalProfileBackups.WaitForBackground(), "Enqueued match backup did not drain");
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            bool unlocked = false;
+            while (DateTime.UtcNow < deadline)
+            {
+                try { using (new FileStream(path + ".lock", FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { unlocked = true; break; } }
+                catch (IOException) { System.Threading.Thread.Sleep(10); }
+            }
+            Check(unlocked, "Lock lease not released after match backup completed");
+            Check(LocalProfileBackups.List(path).Any(entry => entry.Reason == "match"), "Match backup missing after enqueue race test");
+        }
+        finally
+        {
+            release.Set();
+            LocalProfile.BeforeCommitBackupHook = null;
+            LocalProfile.CommitDrainWaitMilliseconds = previousDrain;
+            LocalProfileBackups.BackgroundAutomatic = previousBg;
+        }
+    }
+
+    static void DelayedWorkerRegistration(string root)
+    {
+        string path = ProfilePath(root, "delayed-worker-registration"); Seed(path);
+        bool previousBg = LocalProfileBackups.BackgroundAutomatic;
+        int previousDrain = LocalProfile.CommitDrainWaitMilliseconds;
+        LocalProfileBackups.BackgroundAutomatic = true;
+        LocalProfile.CommitDrainWaitMilliseconds = 50;
+        try
+        {
+            var profile = new LocalProfile(path);
+            int goldBefore = profile.Gold;
+            var prepared = profile.PreparePurchase("pack-standard", 1, 100, "delayed-worker-buy");
+            profile.Dispose();
+            Check(LocalProfile.HasAnyPendingCommit, "Dispose dropped prepared reservation before worker started");
+            // Intentionally do NOT call WaitForPendingCommit or Poll after starting the worker.
+            profile.BeginPreparedPurchaseCommit(prepared);
+            var deadline = DateTime.UtcNow.AddSeconds(10);
+            bool unlocked = false;
+            while (DateTime.UtcNow < deadline)
+            {
+                if (!LocalProfile.IsRegisteredOpen(profile))
+                {
+                    try { using (new FileStream(path + ".lock", FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { unlocked = true; break; } }
+                    catch (IOException) { }
+                }
+                System.Threading.Thread.Sleep(10);
+            }
+            Check(!LocalProfile.IsRegisteredOpen(profile), "Delayed post-dispose worker stayed registered in OpenProfiles");
+            Check(unlocked, "Delayed post-dispose worker did not self-finalize and release lock lease");
+            Check(LocalProfileBackups.List(path).Any(entry => entry.Reason == "purchase"),
+                "Delayed post-dispose worker did not enqueue and write purchase backup");
+            using (var reopened = new LocalProfile(path))
+                Check(reopened.Gold == goldBefore - 100 && reopened.Purchases.Count == 1,
+                    "Delayed post-dispose worker did not persist purchase once");
+        }
+        finally
+        {
+            LocalProfile.CommitDrainWaitMilliseconds = previousDrain;
+            LocalProfileBackups.BackgroundAutomatic = previousBg;
+        }
+    }
+
+    static void StaleSnapshotInterleaving(string root)
+    {
+        string path = ProfilePath(root, "stale-snapshot-interleaving"); Seed(path);
+        var entered = new System.Threading.ManualResetEventSlim(false);
+        var release = new System.Threading.ManualResetEventSlim(false);
+        try
+        {
+            int goldBefore, packsBefore, purchasesBefore;
+            using (var profile = new LocalProfile(path))
+            {
+                goldBefore = profile.Gold; packsBefore = profile.UnopenedPacks; purchasesBefore = profile.Purchases.Count;
+                // (a) Snapshot taken before purchase commits is rejected once the purchase advances data.
+                LocalProfile.BeforeCommitReserveHook = () =>
+                {
+                    entered.Set();
+                    release.Wait(TimeSpan.FromSeconds(10));
+                };
+                string nextDifficulty = NpcDifficultyIds.All.First(id => id != profile.NpcDifficulty && NpcDifficultyIds.IsSelectable(id));
+                var staleWriter = System.Threading.Tasks.Task.Run(() =>
+                {
+                    try { profile.SetNpcDifficulty(nextDifficulty); return false; }
+                    catch (InvalidOperationException) { return true; }
+                });
+                Check(entered.Wait(TimeSpan.FromSeconds(5)), "Stale writer never paused before ReserveCommit");
+                var receipt = profile.Purchase("pack-standard", 1, 100, "interleave-buy");
+                release.Set();
+                Check(staleWriter.Wait(10000) && staleWriter.Result, "Stale snapshot commit was not rejected after purchase committed");
+                Check(profile.Gold == goldBefore - 100 && profile.UnopenedPacks == packsBefore + 1 && profile.Purchases.Any(p => p.Sequence == receipt.Sequence),
+                    "Stale snapshot overwrote purchase receipt, gold, or pack inventory");
+                Check(!profile.HasSourceLedgerReference, "Synchronous commit retained SourceLedger reference chain");
+
+                // (b) CommitChange called while async purchase is in flight is rejected before invoking change callback.
+                var prepared = profile.PreparePurchase("pack-standard", 1, 100, "interleave-buy-2");
+                var commitTask = profile.BeginPreparedPurchaseCommit(prepared);
+                bool callbackRan = false, rejected = false;
+                try { profile.CommitChange(next => { callbackRan = true; return true; }); }
+                catch (InvalidOperationException) { rejected = true; }
+                Check(rejected && !callbackRan, "CommitChange ran callback while async purchase reservation was active");
+                Check(commitTask.Wait(10000), "Async purchase worker did not complete");
+                profile.CompletePreparedPurchase(prepared, commitTask.Result);
+                Check(!profile.HasSourceLedgerReference, "Asynchronous commit retained SourceLedger reference chain");
+            }
+            using (var reopened = new LocalProfile(path))
+                Check(reopened.Gold == goldBefore - 200 && reopened.UnopenedPacks == packsBefore + 2 && reopened.Purchases.Count == purchasesBefore + 2,
+                    "Reopened profile lost interleaved purchase state");
+        }
+        finally
+        {
+            release.Set();
+            LocalProfile.BeforeCommitReserveHook = null;
+        }
+    }
+
+    static void BackgroundStartupBackup(string root)
+    {
+        string path = ProfilePath(root, "bg-startup-backup"); Seed(path);
+        var saved = Read(path);
+        saved.CoreScheduleVersion = 0;
+        Write(path, saved);
+        byte[] preGrantBytes = File.ReadAllBytes(path);
+        var entered = new System.Threading.ManualResetEventSlim(false);
+        var release = new System.Threading.ManualResetEventSlim(false);
+        bool previousBg = LocalProfileBackups.BackgroundAutomatic;
+        LocalProfileBackups.BackgroundAutomatic = true;
+        LocalProfileBackups.FaultHook = stage =>
+        {
+            if (stage != "data-written") return;
+            entered.Set();
+            release.Wait(TimeSpan.FromSeconds(10));
+        };
+        try
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var profile = new LocalProfile(path);
+            sw.Stop();
+            Check(entered.Wait(TimeSpan.FromSeconds(5)), "Startup backup did not run on background worker");
+            Check(sw.ElapsedMilliseconds < 2000 && !release.IsSet,
+                "Startup constructor blocked waiting for background backup (" + sw.ElapsedMilliseconds + " ms)");
+            release.Set();
+            profile.Dispose();
+            Check(LocalProfileBackups.WaitForBackground(), "Startup background backup did not drain");
+            var entry = LocalProfileBackups.List(path).Single(e => e.Reason == "startup");
+            Exact(path, entry, preGrantBytes);
+        }
+        finally
+        {
+            release.Set();
+            LocalProfileBackups.FaultHook = null;
+            LocalProfileBackups.BackgroundAutomatic = previousBg;
+        }
+    }
+
+    static void DeferredQuitGateTests()
+    {
+        var gate = new DeferredQuitGate();
+        var quits = new List<int>();
+        string failure = null;
+        gate.Request(46, 10.0, 5.0, reason => failure = reason, quits.Add);
+        Check(quits.Count == 1 && quits[0] == 46, "Request did not dispatch initial quit(46)");
+        bool allowed = gate.EvaluateWantsToQuit(10.1, 5.0, () => true, () => { }, () => false, _ => { });
+        Check(!allowed, "Busy backup allowed exit");
+        gate.Tick(10.2, () => true, quits.Add);
+        Check(quits.Count == 1, "Tick retried quit while still busy");
+        gate.Tick(10.3, () => false, quits.Add);
+        Check(quits.Count == 2 && quits[1] == 46, "Tick did not retry quit with original exit code 46");
+        allowed = gate.EvaluateWantsToQuit(10.4, 5.0, () => true, () => { }, () => true, _ => { });
+        Check(allowed && failure == null, "Idle drain did not allow exit");
+
+        // Drain exception must block exit and back off 1 second before retrying.
+        gate.Request(46, 20.0, 5.0, reason => failure = reason, quits.Add);
+        quits.Clear();
+        allowed = gate.EvaluateWantsToQuit(20.0, 5.0, () => throw new IOException("commit boom"), () => { }, () => true, _ => { });
+        Check(!allowed, "Commit drain exception allowed exit");
+        gate.Tick(20.5, () => false, quits.Add);
+        Check(quits.Count == 0, "Tick ignored backoff after commit drain exception");
+        gate.Tick(21.1, () => false, quits.Add);
+        Check(quits.Count == 1 && quits[0] == 46, "Tick did not retry after commit drain exception backoff");
+        allowed = gate.EvaluateWantsToQuit(21.2, 5.0, () => true, () => { }, () => throw new IOException("backup boom"), _ => { });
+        Check(!allowed, "Backup drain exception allowed exit");
+
+        // Deadline expiry while busy calls failure callback once and stops retrying.
+        gate = new DeferredQuitGate();
+        int failures = 0;
+        gate.Request(46, 30.0, 2.0, reason => { failures++; failure = reason; }, quits.Add);
+        quits.Clear();
+        gate.EvaluateWantsToQuit(30.0, 2.0, () => false, () => { }, () => true, _ => { });
+        gate.Tick(32.0, () => true, quits.Add);
+        gate.Tick(33.0, () => false, quits.Add);
+        Check(failures == 1 && failure != null && quits.Count == 0, "Expired deferred quit did not invoke failure callback once and stop");
+
+        // Runtime exit codes 44 and 45 must survive deferred shutdown retries unchanged.
+        foreach (int code in new[] { 44, 45 })
+        {
+            quits.Clear();
+            gate.Request(code, 40.0, 5.0, null, quits.Add);
+            Check(!gate.EvaluateWantsToQuit(40.1, 5.0, () => false, () => { }, () => true, _ => { }), "Busy commit allowed exit " + code);
+            gate.Tick(40.2, () => false, quits.Add);
+            Check(quits.Count == 2 && quits[0] == code && quits[1] == code, "Deferred retry lost exit code " + code);
+            Check(gate.EvaluateWantsToQuit(40.3, 5.0, () => true, () => { }, () => true, _ => { }), "Idle drain did not allow exit " + code);
+        }
+
+        // Repeated Request calls for the same active exit code must not reset the deadline or re-dispatch quit.
+        quits.Clear();
+        failures = 0;
+        gate.Request(44, 50.0, 2.0, _ => failures++, quits.Add);
+        Check(!gate.EvaluateWantsToQuit(50.0, 2.0, () => true, () => { }, () => false, _ => { }), "Blocked backup allowed exit 44");
+        gate.Request(44, 51.0, 2.0, _ => failures++, quits.Add);
+        Check(quits.Count == 1, "Repeated Request(44) re-dispatched quit while already active");
+        gate.Tick(52.0, () => true, quits.Add);
+        Check(failures == 1, "Repeated Request(44) reset the original deferred-quit deadline");
+
+        // Fatal exit without failure callback (44/45) stays active past deadline and retries once idle.
+        gate = new DeferredQuitGate();
+        quits.Clear();
+        gate.Request(44, 60.0, 2.0, null, quits.Add);
+        Check(!gate.EvaluateWantsToQuit(60.0, 2.0, () => true, () => { }, () => false, _ => { }), "Busy backup allowed fatal exit 44");
+        gate.Tick(65.0, () => true, quits.Add);
+        Check(quits.Count == 1, "Fatal exit 44 retried while backup was still busy");
+        gate.Tick(66.1, () => false, quits.Add);
+        Check(quits.Count == 2 && quits[1] == 44, "Fatal exit 44 was abandoned after deadline instead of retrying when idle");
     }
 
     static void CommitReplaceFault(string root)
@@ -247,6 +836,12 @@ internal static class BackupChecks
             Check(next != null && File.Exists(path) && File.ReadAllBytes(path).SequenceEqual(next), "Partial commit lost new bytes");
             Check(profile.CustomDecks.Count == drafts && Read(path).CustomDecks.Any(deck => deck.Name == "Recovered"),
                 "Failed commit changed in-memory data or did not preserve next profile");
+            Check(profile.HasCommitDiverged, "Synchronous partial commit recovery did not mark profile diverged");
+            bool blocked = false;
+            try { profile.CreateDraft("Stale", "HERO_08"); }
+            catch (InvalidOperationException) { blocked = true; }
+            Check(blocked && File.ReadAllBytes(path).SequenceEqual(next),
+                "Diverged profile allowed a subsequent commit to overwrite recovered bytes");
         }
         Restart(path);
         Check(!File.Exists(path + ".tmp"), "Commit temp leaked after recovery");

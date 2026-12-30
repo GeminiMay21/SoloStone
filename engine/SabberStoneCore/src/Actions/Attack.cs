@@ -129,7 +129,7 @@ namespace SabberStoneCore.Actions
 				}
                 source = HeroSwapRules.ResolvePhaseHero(source);
                 target = HeroSwapRules.ResolvePhaseHero(target);
-                if (PastColossalCombat.Replace(source, historyAttack.IsForced))
+                if (PastColossalCombat.Replace(source, historyAttack.IsForced) || CombatRules.ReplaceAttackHook?.Invoke(source, historyAttack.IsForced) == true)
                 {
                     historyAttack.SetTarget((ICharacter)g.CurrentEventData.EventTarget);
                     historyAttack.Finish(false);
@@ -165,6 +165,7 @@ namespace SabberStoneCore.Actions
 					var attacker = HeroSwapRules.ResolvePhaseHero(source);
 					attacker.OnAfterAttackTrigger();
 					g.TriggerManager.OnAfterAttackTrigger(attacker);
+                    if (attacker is Hero attackingHero) HandProgressRules.CaptureHeroAttack(attackingHero.Controller);
 					g.ProcessTasks();
 					g.TaskQueue.EndEvent();
 				}
@@ -365,6 +366,7 @@ namespace SabberStoneCore.Actions
 
                 // hslog-tests/139963_battlegrounds_perfect_game.power.log:99182-99240: both hits precede poison.
                 using (game.History ? game.PowerHistory.DamageWave(2 + cleaveTargets.Length) : null)
+                using (FrenzyRules.EnterWave())
                 {
 				int targetRealDamage = target.TakeDamage(source, sourceAttack, combat: true);
                 if (excess > 0 && !targetHadDivineShield) excess = Math.Min(excess, Math.Max(0, targetRealDamage - previousTargetHealth));
@@ -414,7 +416,7 @@ namespace SabberStoneCore.Actions
 				// remove durability from weapon if hero attack
 				if (hero?.Weapon != null)
 					SabberStoneCore.CardSets.Client.Adventures.TombsOfTerror.TombsRules.RecordWeaponAttack(hero.Controller);
-				if (hero?.Weapon != null && !hero.Weapon.IsImmune)
+				if (hero?.Weapon != null && !hero.Weapon.IsImmune && !CombatRules.WeaponKeepsDurability(hero.Weapon))
 				{
 					//hero.Weapon.Durability -= hero.Weapon.Durability > 0 ? 1 : 0;
 					hero.Weapon.Damage += 1;

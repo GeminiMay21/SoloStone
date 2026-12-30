@@ -31,6 +31,8 @@ internal static partial class NativeUIProbe
             postfix: new HarmonyMethod(typeof(NativeUIProbe), nameof(FallbackSyntheticHeroDef)));
         harmony.Patch(Required(typeof(Entity), "GetDefHealth", Type.EmptyTypes),
             postfix: new HarmonyMethod(typeof(NativeUIProbe), nameof(CosmeticHeroDefHealth)));
+        harmony.Patch(Required(typeof(Card), "InitEmoteList", Type.EmptyTypes),
+            postfix: new HarmonyMethod(typeof(NativeUIProbe), nameof(FallbackSyntheticHeroEmotes)));
         // The LoadHeroDef fallback writes BaseHeroSkinInfoManager's private fields directly; all three are load-bearing.
         if (HeroInfoCurrentCardId == null || HeroInfoCurrentCardDef == null || HeroInfoCurrentHeroDef == null)
             throw new InvalidOperationException("BaseHeroSkinInfoManager hero-def fields not found by name.");
@@ -85,6 +87,7 @@ internal static partial class NativeUIProbe
     private static readonly System.Reflection.FieldInfo HeroInfoCurrentCardId = AccessTools.Field(typeof(BaseHeroSkinInfoManager), "m_currentCardId");
     private static readonly System.Reflection.FieldInfo HeroInfoCurrentCardDef = AccessTools.Field(typeof(BaseHeroSkinInfoManager), "m_currentHeroCardDef");
     private static readonly System.Reflection.FieldInfo HeroInfoCurrentHeroDef = AccessTools.Field(typeof(BaseHeroSkinInfoManager), "m_currentHeroDef");
+    private static readonly System.Reflection.FieldInfo CardEmotesField = AccessTools.Field(typeof(Card), "m_emotes");
     private static readonly System.Reflection.FieldInfo BridgeMatchField = AccessTools.Field(typeof(ClientBridge), "match");
 
     internal static void EnsureSyntheticHeroSkins()
@@ -162,6 +165,43 @@ internal static partial class NativeUIProbe
         if (match != null && match.IsCosmeticHeroSkin(__instance.GetEntityId(), cardId)) __result = 30;
     }
 
+    // Adventure hero/boss skins lack standard player EmoteEntryDef entries; fill any missing EmoteType from the base class hero
+    // while preserving any native voice lines the boss/hunter CardDef already ships.
+    private static void FallbackSyntheticHeroEmotes(Card __instance)
+    {
+        if (!active || __instance == null || CardEmotesField == null) return;
+        var entity = __instance.GetEntity();
+        string cardId = entity?.GetCardId();
+        if (entity == null || !entity.IsHero() || string.IsNullOrEmpty(cardId)
+            || !SyntheticHeroSkinById.TryGetValue(cardId, out var entry)
+            || string.IsNullOrEmpty(entry.BaseHero)) return;
+        var match = BridgeMatchField?.GetValue(null) as NativeMatch;
+        if (match == null || !match.IsCosmeticHeroSkin(entity.GetEntityId(), cardId)) return;
+        using (var baseDef = DefLoader.Get()?.GetCardDef(entry.BaseHero))
+        {
+            var baseEmotes = baseDef?.CardDef?.m_EmoteDefs;
+            if (baseEmotes == null || baseEmotes.Count == 0) return;
+            var emotes = CardEmotesField.GetValue(__instance) as List<EmoteEntry>;
+            if (emotes == null)
+            {
+                emotes = new List<EmoteEntry>();
+                CardEmotesField.SetValue(__instance, emotes);
+            }
+            var present = new HashSet<EmoteType>();
+            foreach (var existing in emotes)
+                if (existing != null) present.Add(existing.GetEmoteType());
+            foreach (var def in baseEmotes)
+            {
+                if (def == null || present.Contains(def.m_emoteType)) continue;
+                if (string.IsNullOrEmpty(def.m_emoteSpellPath)
+                    && string.IsNullOrEmpty(def.m_emoteSoundSpellPath)
+                    && string.IsNullOrEmpty(def.m_emoteGameStringKey)) continue;
+                emotes.Add(new EmoteEntry(def.m_emoteType, def.m_emoteSpellPath, def.m_emoteSoundSpellPath, def.m_emoteGameStringKey, __instance));
+                present.Add(def.m_emoteType);
+            }
+        }
+    }
+
     private static bool ProjectEarnedPortraitOwnership(string __0, ref bool __result)
     {
         if (!active || !NativeUIProjection.OwnsEarnedPortrait(Profile, __0)) return true;
@@ -169,10 +209,11 @@ internal static partial class NativeUIProbe
         return false;
     }
 
-    private static bool LocalDeckDisplayHero(CollectionDeck __instance, ref string __result)
+    private static bool LocalDeckDisplayHero(CollectionDeck __instance, bool __0, ref string __result)
     {
         if (!active || Profile == null || __instance == null
             || !(NativeUIProjection.IsPersonalId(__instance.ID) || NativeUIProjection.IsLoanerId(__instance.ID))) return true;
+        if (!__0 && !string.IsNullOrEmpty(__instance.UIHeroOverrideCardID)) return true;
         string hero = NativeBaseHero(__instance);
         if (!Heroes.Contains(hero)) return true;
         // Read the native override so an unsaved editor preview still reflects the player's current edit.
@@ -314,7 +355,7 @@ internal static partial class NativeUIProbe
         return coins;
     }
 
-    private static void RefreshCoins() {
+    internal static void RefreshCoins() {
         var old = cache.TryGetValue(typeof(NetCache.NetCacheCoins), out object previous)
             ? ((NetCache.NetCacheCoins)previous).FavoriteCoins.ToArray() : new int[0];
         var coins = CosmeticCoins();
@@ -357,6 +398,12 @@ internal static partial class NativeUIProbe
     {
         RefreshPets(notifyPetXp);
         RefreshCoins();
+        RefreshHeroSkins();
+        RefreshCardBacks();
+    }
+
+    internal static void RefreshHeroSkins()
+    {
         var manager = CollectionManager.Get() ?? throw new InvalidOperationException("Native collection unavailable during cosmetics refresh");
         var collection = (NetCache.NetCacheCollection)cache[typeof(NetCache.NetCacheCollection)];
         var heroes = NativeUIProjection.CosmeticHeroes(Profile).ToArray();
@@ -387,14 +434,39 @@ internal static partial class NativeUIProbe
             }
         }
         Publish(collection);
-        var oldBacks = cache.TryGetValue(typeof(NetCache.NetCacheCardBacks), out object previousBacks)
-            ? ((NetCache.NetCacheCardBacks)previousBacks).FavoriteCardBacks.ToArray() : new int[0];
         var oldHeroes = cache.TryGetValue(typeof(NetCache.NetCacheFavoriteHeroes), out object previousHeroes)
             ? ((NetCache.NetCacheFavoriteHeroes)previousHeroes).FavoriteHeroes.ToArray()
             : new (TAG_CLASS, NetCache.CardDefinition)[0];
-        if (previousBacks is NetCache.NetCacheCardBacks ownership)
+        var favorites = CosmeticFavorites();
+        Publish(favorites);
+        foreach (var old in oldHeroes.Where(old => !favorites.FavoriteHeroes.Any(f => f.Item1 == old.Item1
+            && f.Item2.Name == old.Item2.Name && f.Item2.Premium == old.Item2.Premium)))
+            manager.UpdateFavoriteHero(old.Item1, old.Item2.Name, old.Item2.Premium, false);
+        foreach (var favorite in favorites.FavoriteHeroes)
+            manager.UpdateFavoriteHero(favorite.Item1, favorite.Item2.Name, favorite.Item2.Premium, true);
+    }
+
+    private static LocalProfile cardBacksPublishedProfile;
+    private static int[] lastNotifiedCardBackFavorites;
+
+    internal static void RefreshCardBacks()
+    {
+        var previous = cache.TryGetValue(typeof(NetCache.NetCacheCardBacks), out object previousBacks)
+            ? (NetCache.NetCacheCardBacks)previousBacks : null;
+        if (previous != null && ReferenceEquals(cardBacksPublishedProfile, Profile))
         {
-            var added = Profile.OwnedCardBacks.Except(ownership.CardBacks).ToArray();
+            var owned = Profile.OwnedCardBacks;
+            var favs = Profile.FavoriteCardBacks;
+            if (previous.CardBacks.Count == owned.Count && previous.FavoriteCardBacks.Count == favs.Count
+                && previous.CardBacks.SetEquals(owned) && previous.FavoriteCardBacks.SetEquals(favs))
+                return;
+        }
+        var oldBacks = lastNotifiedCardBackFavorites ?? (previous != null ? previous.FavoriteCardBacks.ToArray() : new int[0]);
+        cardBacksPublishedProfile = null;
+        lastNotifiedCardBackFavorites = oldBacks;
+        if (previous != null)
+        {
+            var added = Profile.OwnedCardBacks.Except(previous.CardBacks).ToArray();
             if (added.Length != 0)
             {
                 var backManager = CardBackManager.Get() ?? throw new InvalidOperationException("Native card-back manager unavailable");
@@ -408,18 +480,13 @@ internal static partial class NativeUIProbe
             }
         }
         var backs = CosmeticCardBacks();
-        var favorites = CosmeticFavorites();
         Publish(backs);
-        Publish(favorites);
         // Use native notifications after replacing snapshots; no additive grant replay.
         foreach (int back in oldBacks.Where(id => !Profile.FavoriteCardBacks.Contains(id)))
             NetCache.Get().ProcessNewFavoriteCardBack(back, false);
         foreach (int back in Profile.FavoriteCardBacks) NetCache.Get().ProcessNewFavoriteCardBack(back, true);
-        foreach (var old in oldHeroes.Where(old => !favorites.FavoriteHeroes.Any(f => f.Item1 == old.Item1
-            && f.Item2.Name == old.Item2.Name && f.Item2.Premium == old.Item2.Premium)))
-            manager.UpdateFavoriteHero(old.Item1, old.Item2.Name, old.Item2.Premium, false);
-        foreach (var favorite in favorites.FavoriteHeroes)
-            manager.UpdateFavoriteHero(favorite.Item1, favorite.Item2.Name, favorite.Item2.Premium, true);
+        lastNotifiedCardBackFavorites = Profile.FavoriteCardBacks.ToArray();
+        cardBacksPublishedProfile = Profile;
     }
 
     private static bool ToggleLocalCardBack(int __0) => SelectLocalCardBack(__0, Profile == null || !Profile.FavoriteCardBacks.Contains(__0));
@@ -432,7 +499,7 @@ internal static partial class NativeUIProbe
             if (!active || !ready || Profile == null) throw new InvalidOperationException("Local cosmetics are not ready.");
             NativeUIProjection.SelectCardBack(Profile, __0, __1);
             saved = true;
-            RefreshCosmetics();
+            RefreshCardBacks();
         } catch (Exception error) { CosmeticSelectionFailed(error, saved); }
         return false;
     }
@@ -472,7 +539,7 @@ internal static partial class NativeUIProbe
             if (equip) NativeUIProjection.SelectHeroVersion(Profile, heroClass, hero.Name, favorite, (int)hero.Premium);
             else NativeUIProjection.SetHeroVersionFavorite(Profile, heroClass, hero.Name, favorite, (int)hero.Premium);
             saved = true;
-            RefreshCosmetics();
+            RefreshHeroSkins();
         } catch (Exception error) { CosmeticSelectionFailed(error, saved); }
     }
 

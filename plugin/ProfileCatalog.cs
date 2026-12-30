@@ -115,11 +115,21 @@ public static class ProfileCatalog
 
     public static string CatalogPath(string legacy) => Path.Combine(Root(legacy), "profiles.xml");
     public static string SwitchPath(string legacy) => Path.Combine(Root(legacy), "profile-switch.xml");
-    public static IReadOnlyList<ProfileSlot> List(string legacy)
+    internal sealed class CatalogSnapshot
+    {
+        internal IReadOnlyList<ProfileSlot> Slots;
+        internal string SelectedId;
+    }
+
+    internal static CatalogSnapshot ReadSnapshot(string legacy)
     {
         legacy = CanonicalLegacy(legacy);
-        return Load(legacy).Slots.Select(row => { var copy = Copy(row); copy.Unavailable = SlotProblem(legacy, row); return copy; }).ToArray();
+        var loaded = Load(legacy);
+        var slots = loaded.Slots.Select(row => { var copy = Copy(row); copy.Unavailable = SlotProblem(legacy, row); return copy; }).ToArray();
+        return new CatalogSnapshot { Slots = slots, SelectedId = loaded.SelectedId };
     }
+
+    public static IReadOnlyList<ProfileSlot> List(string legacy) => ReadSnapshot(legacy).Slots;
     public static string SelectedId(string legacy) => Load(legacy).SelectedId;
 
     public static string ProfilePathForId(string legacy, string id)
@@ -584,7 +594,7 @@ public static class ProfileCatalog
             OfflineGuard.RejectReparsePoints(path); OfflineGuard.RejectReparsePoints(temporary);
             if (File.Exists(temporary)) File.Delete(temporary);
             File.WriteAllLines(temporary, new[] { "schema=1", "slotId=" + slotId, "runId=" + runId, "utc=" + DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture) });
-            if (File.Exists(path)) File.Replace(temporary, path, null); else File.Move(temporary, path);
+            SaveFile.Publish(temporary, path);
         }
 
         // Marker for a bind. Auto-open: Decide armed it before the checks (an Arm failure there already sent the launch to the picker), so it
@@ -894,7 +904,7 @@ public static class ProfileCatalog
         {
             FaultHook?.Invoke("before-replace:" + Path.GetFileName(path));
             // Not atomic on Windows/Wine (target -> .bak, then temp -> target); RecoverCatalog handles a crash in between.
-            if (File.Exists(path)) File.Replace(temporary, path, backup ? path + ".bak" : null); else File.Move(temporary, path);
+            SaveFile.Publish(temporary, path, backup ? path + ".bak" : null);
         }
         catch
         {

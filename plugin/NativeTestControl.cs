@@ -579,6 +579,7 @@ internal sealed partial class NativeTestControl
                         view.State["optionsPanels"] = NativeOptionsPanels.State();
                         view.State["deckGuide"] = NativeDeckPickerGuide.State();
                         view.State["cashInChest"] = NativeCashInRank.ChestState();
+                        view.State["chestRewardsButton"] = NativeChestRewards.State();
                         view.State["deckGuideCards"] = NativeGuideCards.State();
                         view.State["deckRecord"] = NativeDeckRecord.State();
                         view.State["deckImport"] = DeckImportState();
@@ -2434,6 +2435,8 @@ internal sealed partial class NativeTestControl
         var scenarioOutcome = DebugScenario.LastOutcome;
         try { view.State["run"] = NativeRunModes.TestView(); }
         catch (Exception error) { view.State["run"] = new JsonNode { { "error", error.GetType().Name + ": " + error.Message } }; }
+        try { view.State["duels"] = NativeDuelsMode.TestView(); }
+        catch (Exception error) { view.State["duels"] = new JsonNode { { "error", error.GetType().Name + ": " + error.Message } }; }
         view.State["debugScenario"] = scenarioOutcome == null ? null : new JsonNode {
             { "status", scenarioOutcome.Status }, { "detail", scenarioOutcome.Detail }, { "runId", scenarioOutcome.RunId } };
 #if !SOLOSTONE_RELEASE && ENGINE_SOURCE

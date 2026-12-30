@@ -42,6 +42,7 @@ internal static partial class NativeUIProbe
             harmony.Patch(AccessTools.Method(typeof(DeckRule_SideboardSubset), hook.Item1)
                 ?? throw new MissingMethodException(nameof(DeckRule_SideboardSubset), hook.Item1),
                 prefix: new HarmonyMethod(typeof(NativeUIProbe), hook.Item2));
+        NativeZilliaxHistory.Initialize(harmony);
     }
 
     private static bool LocalSubsetOwner(SideboardDeck side, out string owner, out bool ignoresClassRule)
@@ -63,7 +64,9 @@ internal static partial class NativeUIProbe
         try
         {
             if (!LocalSubsetOwner(sideboardDeck, out string owner, out bool ignores)) return true;
-            __result = LocalDecks.SideboardEligible(owner, cardId);
+            var heroClass = sideboardDeck?.MainDeck != null ? LocalDecks.TryHeroClass(NativeBaseHero(sideboardDeck.MainDeck))
+                : SabberStoneCore.Enums.CardClass.INVALID;
+            __result = LocalDecks.SideboardEligible(owner, cardId, heroClass);
             ignoresClassRule = __result && ignores;
             return false;
         }
@@ -81,7 +84,9 @@ internal static partial class NativeUIProbe
                 ignoreRules.Add(DeckRule.RuleType.IS_CLASS_CARD_OR_NEUTRAL);
                 ignoreRules.Add(DeckRule.RuleType.IS_DUAL_CLASS_CARD_OR_NEUTRAL);
             }
-            int outside = deck.GetCardsWithCardID().Count(id => !LocalDecks.SideboardEligible(owner, id));
+            var heroClass = side.MainDeck != null ? LocalDecks.TryHeroClass(NativeBaseHero(side.MainDeck))
+                : SabberStoneCore.Enums.CardClass.INVALID;
+            int outside = deck.GetCardsWithCardID().Count(id => !LocalDecks.SideboardEligible(owner, id, heroClass));
             reason = outside > 0 ? new RuleInvalidReason(GameStrings.Format("GLUE_COLLECTION_DECK_RULE_OUTSIDE_SIDEBOARD_SUBSET", outside), outside) : null;
             __result = outside == 0;
             return false;
@@ -95,11 +100,22 @@ internal static partial class NativeUIProbe
         return profile.GetDraft(draft.Id).Name;
     }
 
+    // The player finished with the deck: Done, a rename, or leaving the collection.
+    private static bool IsPlayerDeckSave(CollectionDeck.ChangeSource source) => source == CollectionDeck.ChangeSource.SaveCurrentDeck
+        || source == CollectionDeck.ChangeSource.PocoSetDeckName || source == CollectionDeck.ChangeSource.OnScenePreUnload;
+
+    // Whether a personal deck needs no write. `sameCards` compares card ids with the save, so a swap of card versions
+    // (Signature for Golden) shows only here. It is read against the projected baseline, never the save: a version that is
+    // no longer owned shows as a Normal ghost in both, which is not the player's edit.
+    internal static bool IsUnchangedDraft(bool sameCards, CollectionDeck.ChangeSource source, CollectionDeck edited, CollectionDeck prior) =>
+        sameCards && (!IsPlayerDeckSave(source) || SameCardVersions(edited, prior));
+
+    private static bool SameCardVersions(CollectionDeck first, CollectionDeck second) =>
+        SameDeckEntries(DeckEntries(first), DeckEntries(second)) && SameSideboardEntries(ReadSideboards(first), ReadSideboards(second));
+
     internal static bool IsNameOnlyDraftSave(CollectionDeck edited, CollectionDeck prior) =>
         prior != null && edited.Name != prior.Name && SupportedNativeEnvelope(edited)
-        && SameNativeEnvelope(edited, prior, compareName: false)
-        && SameDeckEntries(DeckEntries(edited), DeckEntries(prior))
-        && SameSideboardEntries(ReadSideboards(edited), ReadSideboards(prior));
+        && SameNativeEnvelope(edited, prior, compareName: false) && SameCardVersions(edited, prior);
 
     private static bool SameNativeEnvelope(CollectionDeck first, CollectionDeck second, bool compareName = true) =>
         first.ID == second.ID && first.Type == second.Type && (!compareName || first.Name == second.Name)
@@ -126,7 +142,7 @@ internal static partial class NativeUIProbe
         string[] ids = entries.Select(card => card.Id).ToArray();
         string hero = NativeBaseHero(working);
         if (working.FormatType != FormatType.FT_CLASSIC) ValidateNativeDeckCards(ids);
-        if (!NativeDeckRunes.Compatible(hero, ids, working.GetRuneOrder()))
+        if (!NativeDeckRunes.CanNormalize(hero, ids, working.GetRuneOrder()))
             throw new InvalidOperationException("Native runes do not cover the deck cards.");
         var persisted = profile.GetDraft(working.ID)
             ?? throw new InvalidOperationException("Unknown local deck: " + working.ID);
@@ -178,11 +194,12 @@ internal static partial class NativeUIProbe
         NetCache.DeckHeader header, long rank)
     {
         var expected = ExpectedHeader(saved.Id, LocalProfile.LedgerDeck(saved.Name, saved.Hero, saved.Cards, saved.Sideboards, false, saved.Format),
-            saved.Name, rank, saved.Cosmetics);
+            saved.Name, rank, saved.Cosmetics, saved.CardEntries);
         working.SetRuneOrder(NativeDeckRunes.Order(saved.Hero, saved.Cards));
         working.SortOrder = rank;
         // A removed skin leaves the skin id behind with HeroOverridden false; project the saved cosmetics exactly.
         working.HeroCardID = expected.Hero; working.HeroOverridden = expected.HeroOverridden;
+        working.UIHeroOverrideCardID = expected.UIHeroOverride; working.UIHeroOverridePremium = expected.UIHeroOverridePremium;
         working.CosmeticCoinID = expected.CosmeticCoin; working.RandomCoinUseFavorite = expected.RandomCoinUseFavorite;
         working.CardBackID = expected.CardBack; working.RandomHeroUseFavorite = expected.RandomHeroUseFavorite;
         working.PetID = expected.Pet; working.PetVariantID = expected.PetVariant; working.RandomPetUseFavorite = expected.RandomPetUseFavorite;
@@ -190,12 +207,17 @@ internal static partial class NativeUIProbe
         CopyHeader(expected, header);
     }
 
-    internal static NetCache.DeckHeader ExpectedHeader(long id, LocalDeck deck, string name, long rank, LocalDeckCosmetics cosmetics = null)
+    internal static NetCache.DeckHeader ExpectedHeader(long id, LocalDeck deck, string name, long rank, LocalDeckCosmetics cosmetics = null,
+        System.Collections.Generic.IReadOnlyList<LocalDeckCard> entries = null)
     {
         RuneType[] runes = NativeDeckRunes.Order(deck.Hero, deck.CardIds);
         int? random = cosmetics != null && cosmetics.RandomCardBack ? RandomCardBackId() : null;
+        string uiHeroOverride = LocalDecks.PrebuiltDeckHeroOverride(deck.CardIds);
+        TAG_PREMIUM uiHeroOverridePremium = uiHeroOverride != null && entries != null && entries.Count == 1
+            ? (TAG_PREMIUM)entries[0].Premium : TAG_PREMIUM.NORMAL;
         return new NetCache.DeckHeader {
             ID = id, Name = name, Hero = cosmetics?.HeroSkin ?? deck.Hero, HeroPower = deck.Hero + "bp",
+            UIHeroOverride = uiHeroOverride, UIHeroOverridePremium = uiHeroOverridePremium,
             HeroOverridden = cosmetics?.HeroSkin != null, RandomHeroUseFavorite = cosmetics?.RandomHeroUseFavorite ?? false,
             CosmeticCoin = cosmetics?.Coin is int coin && !string.IsNullOrEmpty(NativeMatch.NativeCoinCard(coin)) ? cosmetics.Coin : null, RandomCoinUseFavorite = cosmetics?.RandomCoinUseFavorite ?? true,
             Type = DeckType.NORMAL_DECK, CardBack = random ?? cosmetics?.CardBack, FormatType = deck.IsClassic ? FormatType.FT_CLASSIC : deck.IsWild ? FormatType.FT_WILD : FormatType.FT_STANDARD, SortOrder = rank,
@@ -338,6 +360,13 @@ internal static partial class NativeUIProbe
                 ProjectMissingDraftCards(native, recipe, true);
                 ProjectSideboards(native, recipe.Sideboards);
                 RefreshCraftingOwnership(native, new[] { cardId });
+                string uiHero = LocalDecks.PrebuiltDeckHeroOverride(recipe.Cards);
+                if (uiHero != null)
+                {
+                    native.UIHeroOverrideCardID = uiHero;
+                    native.UIHeroOverridePremium = recipe.CardEntries.Count == 1
+                        ? (TAG_PREMIUM)recipe.CardEntries[0].Premium : TAG_PREMIUM.NORMAL;
+                }
             }
         }
         CollectionDeckTray.Get()?.GetCardsContent()?.UpdateCardList();
@@ -429,6 +458,13 @@ internal static partial class NativeUIProbe
             ? deck.FindPrimaryFabledCardSlot(definition) ?? slot : slot;
     }
 
+    private static bool ValidUIHeroOverride(CollectionDeck deck)
+    {
+        string expected = LocalDecks.PrebuiltDeckHeroOverride(deck.GetCardsWithCardID());
+        if (expected == null) return string.IsNullOrEmpty(deck.UIHeroOverrideCardID);
+        return string.IsNullOrEmpty(deck.UIHeroOverrideCardID) || deck.UIHeroOverrideCardID == expected;
+    }
+
     private static bool SupportedNativeEnvelope(CollectionDeck deck) => deck != null
         && deck.Type == DeckType.NORMAL_DECK
         && (deck.FormatType == FormatType.FT_STANDARD || deck.FormatType == FormatType.FT_CLASSIC
@@ -436,28 +472,31 @@ internal static partial class NativeUIProbe
         && deck.SourceType == DeckSourceType.DECK_SOURCE_TYPE_NORMAL
         && (!deck.HeroOverridden || LocalDecks.PlayerHeroes.Contains(NativeBaseHero(deck)))
         && deck.CreatedFromShareableDeck == null && SupportedSideboards(deck)
-        && string.IsNullOrEmpty(deck.UIHeroOverrideCardID)
+        && ValidUIHeroOverride(deck)
         && deck.GetSlots().All(slot => slot != null);
 
     private static bool SameFixedPersonalEnvelope(CollectionDeck first, CollectionDeck second) =>
-        // Card back, hero skin, format convert (Standard <-> Wild) and the random-hero toggle may change on a personal deck.
+        // Card back, hero skin, format convert (Standard <-> Wild), Whizbang/Zayle UI hero override and the random-hero toggle may change on a personal deck.
         first != null && second != null && first.ID == second.ID && first.Type == second.Type
         && NativeBaseHero(first) == NativeBaseHero(second)
         && first.NeedsName == second.NeedsName && first.SeasonId == second.SeasonId
         && first.BrawlLibraryItemId == second.BrawlLibraryItemId
         && (first.FormatType == second.FormatType || (LocalDecks.WildEnabled && first.FormatType != FormatType.FT_CLASSIC && second.FormatType != FormatType.FT_CLASSIC))
-        && first.SourceType == second.SourceType && first.UIHeroOverrideCardID == second.UIHeroOverrideCardID
-        && first.UIHeroOverridePremium == second.UIHeroOverridePremium && first.Locked == second.Locked
+        && first.SourceType == second.SourceType && ValidUIHeroOverride(first) && ValidUIHeroOverride(second)
+        && first.Locked == second.Locked
         && (first.GetRuneOrder().SequenceEqual(second.GetRuneOrder())
-            || NativeBaseHero(first) == "HERO_11" && NativeBaseHero(second) == "HERO_11"
-                && NativeDeckRunes.Compatible("HERO_11", first.GetCardsWithCardID(), first.GetRuneOrder()))
+            || (NativeDeckRunes.HasRunes(NativeBaseHero(first), first.GetCardsWithCardID())
+                || NativeDeckRunes.HasRunes(NativeBaseHero(second), second.GetCardsWithCardID()))
+                && NativeDeckRunes.CanNormalize(NativeBaseHero(first), first.GetCardsWithCardID(), first.GetRuneOrder()))
         && first.CreatedFromShareableDeck == null && second.CreatedFromShareableDeck == null
         && SupportedSideboards(first) && SupportedSideboards(second);
 
     internal static LocalSideboard[] ReadSideboards(CollectionDeck deck)
     {
-        var rows = new System.Collections.Generic.List<LocalSideboard>();
-        foreach (var row in deck.GetAllSideboards().OrderBy(row => row.Key, StringComparer.Ordinal))
+        var all = deck.GetAllSideboards();
+        if (all == null || all.Count == 0) return Array.Empty<LocalSideboard>();
+        var rows = new System.Collections.Generic.List<LocalSideboard>(all.Count);
+        foreach (var row in all.OrderBy(row => row.Key, StringComparer.Ordinal))
             rows.Add(new LocalSideboard { Source = row.Key, CardEntries = DeckEntries(row.Value) });
         return rows.ToArray();
     }
@@ -467,7 +506,12 @@ internal static partial class NativeUIProbe
         deck.ClearSideboards();
         foreach (var row in rows)
         {
-            var sideboard = deck.GetOrCreateSideboard(row.Source, TAG_PREMIUM.NORMAL);
+            var ownerSlot = deck.GetSlots().FirstOrDefault(slot => slot.CardID == row.Source);
+            var ownerPremium = TAG_PREMIUM.NORMAL;
+            if (ownerSlot != null)
+                foreach (var candidate in new[] { TAG_PREMIUM.DIAMOND, TAG_PREMIUM.SIGNATURE, TAG_PREMIUM.GOLDEN })
+                    if (ownerSlot.SlotCount(candidate) > 0) { ownerPremium = candidate; break; }
+            var sideboard = deck.GetOrCreateSideboard(row.Source, ownerPremium);
             foreach (var card in row.CardEntries)
             {
                 // Native add sets Owned and splits blue ghosts exactly as it does in the main deck;
@@ -482,15 +526,19 @@ internal static partial class NativeUIProbe
     private static bool SupportedSideboards(CollectionDeck deck)
     {
         if (deck.GetAllSideboards().Any(row => row.Value == null || row.Value.GetSlots().Any(slot => slot == null))) return false;
-        try { LocalDecks.ValidateNativeSave(deck.GetCardsWithCardID(), ReadSideboards(deck)); return true; }
+        try { LocalDecks.ValidateNativeSave(deck.GetCardsWithCardID(), ReadSideboards(deck), heroClass: LocalDecks.TryHeroClass(NativeBaseHero(deck))); return true; }
         catch (InvalidOperationException) { return false; }
         catch (ArgumentException) { return false; }
     }
 
     // Ids only: native may swap an unowned version for a Normal ghost on either side of a comparison.
     internal static bool SameSideboards(CollectionDeck first, CollectionDeck second) => SideboardSignature(ReadSideboards(first)) == SideboardSignature(ReadSideboards(second));
-    internal static string SideboardSignature(System.Collections.Generic.IEnumerable<LocalSideboard> rows) => string.Join(";", rows
-        .OrderBy(row => row.Source, StringComparer.Ordinal).Select(row => row.Source + ":" + string.Join(",", row.Cards.OrderBy(id => id, StringComparer.Ordinal))));
+    internal static string SideboardSignature(System.Collections.Generic.IEnumerable<LocalSideboard> rows)
+    {
+        if (rows == null || (rows is System.Collections.Generic.ICollection<LocalSideboard> collection && collection.Count == 0)) return "";
+        return string.Join(";", rows
+            .OrderBy(row => row.Source, StringComparer.Ordinal).Select(row => row.Source + ":" + string.Join(",", row.Cards.OrderBy(id => id, StringComparer.Ordinal))));
+    }
 
     private static void CopyHeader(NetCache.DeckHeader source, NetCache.DeckHeader target)
     {
@@ -507,4 +555,78 @@ internal static partial class NativeUIProbe
         target.RandomPetUseFavorite = source.RandomPetUseFavorite;
     }
 
+}
+
+// Live 2026-12-27: ZilliaxDeckSideboardTray.Awake requests packet 708 (GetCustomizedCardHistoryRequest) and leaves
+// m_savedZilliaxResponse null offline; Hide() after GLUE_ZILLIAX_BUILD unconditionally dereferences
+// m_savedZilliaxResponse.Cards.Count (NullReferenceException), aborting base.Hide(). Serve an initialized in-session
+// response offline and record UpdateCustomizedCard updates locally.
+internal static class NativeZilliaxHistory
+{
+    private static readonly List<PegasusUtil.CustomizedCard> history = new List<PegasusUtil.CustomizedCard>();
+    private const int DefaultHistoryCap = 8;
+    private static int requestedLimit = DefaultHistoryCap;
+
+    internal static void Initialize(Harmony harmony)
+    {
+        harmony.Patch(AccessTools.Method(typeof(Network), nameof(Network.GetCustomizedCardHistoryRequest), new[] { typeof(uint) })
+            ?? throw new MissingMethodException(nameof(Network), nameof(Network.GetCustomizedCardHistoryRequest)),
+            prefix: new HarmonyMethod(typeof(NativeZilliaxHistory), nameof(OnHistoryRequest)));
+        harmony.Patch(AccessTools.Method(typeof(Network), nameof(Network.GetCustomizedCardHistoryResponse), Type.EmptyTypes)
+            ?? throw new MissingMethodException(nameof(Network), nameof(Network.GetCustomizedCardHistoryResponse)),
+            prefix: new HarmonyMethod(typeof(NativeZilliaxHistory), nameof(OnHistoryResponse)));
+        harmony.Patch(AccessTools.Method(typeof(Network), nameof(Network.UpdateCustomizedCard), new[] { typeof(PegasusUtil.CustomizedCard) })
+            ?? throw new MissingMethodException(nameof(Network), nameof(Network.UpdateCustomizedCard)),
+            prefix: new HarmonyMethod(typeof(NativeZilliaxHistory), nameof(OnUpdateCustomizedCard)));
+    }
+
+    private static bool OnHistoryRequest(uint __0)
+    {
+        if (!NativeUIProbe.Active) return true;
+        requestedLimit = (int)Math.Min(__0, (uint)int.MaxValue);
+        if (history.Count > requestedLimit)
+            history.RemoveRange(requestedLimit, history.Count - requestedLimit);
+        // ZilliaxDeckSideboardTray.Awake registers handler 708 immediately before sending this request.
+        Network.Get()?.FakeHandleType((int)PegasusUtil.GetCustomizedCardHistoryResponse.PacketID.ID);
+        return false;
+    }
+
+    private static bool OnHistoryResponse(ref PegasusUtil.GetCustomizedCardHistoryResponse __result)
+    {
+        if (!NativeUIProbe.Active) return true;
+        var response = new PegasusUtil.GetCustomizedCardHistoryResponse { Cards = new List<PegasusUtil.CustomizedCard>() };
+        int limit = Math.Max(0, requestedLimit);
+        foreach (var card in history.Take(limit))
+            response.Cards.Add(new PegasusUtil.CustomizedCard
+            {
+                ModuleCardId1 = card.ModuleCardId1,
+                ModuleCardId2 = card.ModuleCardId2,
+                PortraitCardId = card.PortraitCardId
+            });
+        __result = response;
+        return false;
+    }
+
+    private static bool OnUpdateCustomizedCard(PegasusUtil.CustomizedCard __0)
+    {
+        if (!NativeUIProbe.Active) return true;
+        if (__0 != null && requestedLimit > 0)
+        {
+            bool duplicate = history.Any(existing =>
+                existing.PortraitCardId == __0.PortraitCardId
+                && ((existing.ModuleCardId1 == __0.ModuleCardId1 && existing.ModuleCardId2 == __0.ModuleCardId2)
+                    || (existing.ModuleCardId1 == __0.ModuleCardId2 && existing.ModuleCardId2 == __0.ModuleCardId1)));
+            if (!duplicate)
+            {
+                while (history.Count >= requestedLimit) history.RemoveAt(history.Count - 1);
+                history.Insert(0, new PegasusUtil.CustomizedCard
+                {
+                    ModuleCardId1 = __0.ModuleCardId1,
+                    ModuleCardId2 = __0.ModuleCardId2,
+                    PortraitCardId = __0.PortraitCardId
+                });
+            }
+        }
+        return false;
+    }
 }

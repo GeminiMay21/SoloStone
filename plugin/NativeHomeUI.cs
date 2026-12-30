@@ -176,15 +176,22 @@ internal static class NativeHomeUI
         return path;
     }
 
+    private static bool textTypesResolved;
+    private static readonly string[] TextTypeNames = { "TMPro.TMP_Text", "UnityEngine.TextMesh" };
+
     private static IEnumerable<Component> DrawerText(Box box)
     {
         // TMP and TextMesh are optional client assemblies, so never add a hard dependency on either.
-        foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
-            foreach (string name in new[] { "TMPro.TMP_Text", "UnityEngine.TextMesh" })
-            {
-                var type = assembly.GetType(name, false);
-                if (type != null && !textTypes.ContainsKey(type)) textTypes[type] = type.GetProperty("text");
-            }
+        if (!textTypesResolved)
+        {
+            foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
+                foreach (string name in TextTypeNames)
+                {
+                    var type = assembly.GetType(name, false);
+                    if (type != null && !textTypes.ContainsKey(type)) textTypes[type] = type.GetProperty("text");
+                }
+            if (textTypes.Count >= TextTypeNames.Length) textTypesResolved = true;
+        }
         var seen = new HashSet<Component>();
         foreach (var root in new Component[] { box.m_Drawer, (box.m_journalButtonWidget as WidgetInstance)?.Widget,
             box.m_journalButtonWidget, box.GetOldJournalButton(), box })

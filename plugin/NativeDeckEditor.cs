@@ -14,6 +14,8 @@ internal static partial class NativeUIProbe
     {
         // No contraband ownership prefix: retail CanCardBeAddedAsOwned owns sideboard cards only through the collection.
         InitializeSideboardSubset(harmony);
+        NativeTouristDeckRules.Initialize(harmony, () => active, id => Profile?.HasDraft(id) == true,
+            message => log?.LogInfo(message), message => log?.LogWarning(message));
         InitializeWildFormat(harmony);
         harmony.Patch(AccessTools.Method(typeof(CollectionManagerDisplay), "UpdateSetFilters",
                 new[] { typeof(FormatType), typeof(bool), typeof(bool), typeof(bool) }),
@@ -31,20 +33,29 @@ internal static partial class NativeUIProbe
     private static bool LocalDeckCopyCount(string __0, CollectionDeck __1, ref int __result)
     {
         if (!active || __1 == null || __1 is SideboardDeck || __1.HasSideboardCards || !NativeUIProjection.IsPersonalId(__1.ID)
-            || Profile.GetDraft(__1.ID) == null
-            || !(LocalDecks.CustomCards.Any(card => card.Id == __0) || LocalDecks.IsLegalWildCard(__0))) return true;
+            || Profile?.HasDraft(__1.ID) != true
+            || !(LocalDecks.IsCustomCard(__0) || LocalDecks.IsLegalWildCard(__0))) return true;
         __result = NativeUIProjection.DeckCopyCount(__1.GetCardsWithCardID(), __0);
         return false;
     }
 
-    private static bool EnforcePersonalCopyLimit(CollectionDeck __instance, EntityDef __0, ref bool __result)
+    private static bool EnforcePersonalCopyLimit(CollectionDeck __instance, EntityDef __0, DeckRule.RuleType[] ignoreRules, ref bool __result)
     {
         if (!active || __instance is SideboardDeck || !NativeUIProjection.IsPersonalId(__instance.ID)
-            || Profile.GetDraft(__instance.ID) == null) return true;
+            || Profile?.HasDraft(__instance.ID) != true) return true;
         string id = __0?.GetCardId();
-        if (id == null || !NativeUIProjection.DeckCopyLimitReached(__instance.GetCardsWithCardID(), id)) return true;
-        __result = false;
-        return false;
+        if (id == null) return true;
+        if ((!NativeTouristDeckRules.IsIgnored(ignoreRules, DeckRule.RuleType.COUNT_COPIES_OF_EACH_CARD)
+                && NativeUIProjection.DeckCopyLimitReached(__instance.GetCardsWithCardID(), id))
+            || (!NativeTouristDeckRules.IsIgnored(ignoreRules, DeckRule.RuleType.IS_CLASS_CARD_OR_NEUTRAL)
+                && !NativeTouristDeckRules.CardAllowedByClassRule(__0, __instance, allowOffClassTouristForFilter: false))
+            || (!NativeTouristDeckRules.IsIgnored(ignoreRules, DeckRule.RuleType.TOURIST_LIMIT)
+                && NativeTouristDeckRules.ExceedsTouristLimit(__0, __instance)))
+        {
+            __result = false;
+            return false;
+        }
+        return true;
     }
 
     internal static void RefreshCoreProgression(string bonusCardId = null)
@@ -214,6 +225,7 @@ internal static partial class NativeUIProbe
 
     private static bool SaveLocalDraft(CollectionDeck __instance, CollectionDeck.ChangeSource __0)
     {
+        if (NativeDuelsDeck.IsTempDeck(__instance)) return false;
         if (active && __instance is SideboardDeck sideboard) __instance = sideboard.MainDeck;
         bool supportedSource = __0 == CollectionDeck.ChangeSource.MarkDeckAsSeen
             || __0 == CollectionDeck.ChangeSource.PocoSetDeckName
@@ -232,10 +244,11 @@ internal static partial class NativeUIProbe
             LocalCustomDeck persisted = Profile.GetDraft(id);
             bool personal = NativeUIProjection.IsPersonalId(id);
             bool loaner = IsLoanerId(id);
-            bool exact = persisted != null && ExactProjectedDeck(__instance, id)
-                && ExactProjectedDeck(CollectionManager.Get().GetBaseDeck(id), id) && ExactProjectedHeader(id);
+            CollectionDeck prior = CollectionManager.Get().GetBaseDeck(id);
+            bool exact = IsUnchangedDraft(persisted != null && ExactProjectedDeck(__instance, id)
+                && ExactProjectedDeck(prior, id) && ExactProjectedHeader(id), __0, __instance, prior);
             bool exactLoaner = loaner && ExactProjectedDeck(__instance, id)
-                && ExactProjectedDeck(CollectionManager.Get().GetBaseDeck(id), id) && ExactProjectedHeader(id);
+                && ExactProjectedDeck(prior, id) && ExactProjectedHeader(id);
             NativeDeckSaveDisposition disposition = NativeUIProjection.DeckSaveAction(active, personal,
                 persisted != null, deletedDrafts.Contains(id), exact, loaner,
                 __0 == CollectionDeck.ChangeSource.StopDragToReorder, ownershipReconcile, exactLoaner, craftingSynchronize);
@@ -250,17 +263,15 @@ internal static partial class NativeUIProbe
             }
             if (disposition == NativeDeckSaveDisposition.Reject && ownershipReconcile)
                 log.LogWarning("NATIVE_DECK ownership reconcile differs for " + id + ": edited=" + (ExactProjectedDeckProblem(__instance, id) ?? "exact")
-                    + "; base=" + (ExactProjectedDeckProblem(CollectionManager.Get().GetBaseDeck(id), id) ?? "exact")
+                    + "; base=" + (ExactProjectedDeckProblem(prior, id) ?? "exact")
                     + "; header=" + ExactProjectedHeader(id));
             if (disposition == NativeDeckSaveDisposition.Reject)
                 throw new InvalidOperationException((ownershipReconcile
                     ? "Reward reconciliation changed an authoritative local deck: " + id
                     : loaner ? "Loaner decks are immutable: " + id : "Unknown local deck: " + id));
-            CollectionDeck prior = CollectionManager.Get().GetBaseDeck(id);
             if (!ExactProjectedDeck(prior, id) || !ExactProjectedHeader(id))
                 throw new InvalidOperationException("Unsupported local deck variant or sideboard.");
-            if ((__0 == CollectionDeck.ChangeSource.SaveCurrentDeck || __0 == CollectionDeck.ChangeSource.PocoSetDeckName
-                || __0 == CollectionDeck.ChangeSource.OnScenePreUnload) && IsNameOnlyDraftSave(__instance, prior))
+            if (IsPlayerDeckSave(__0) && IsNameOnlyDraftSave(__instance, prior))
             {
                 SaveLocalDraftName(__instance, persisted);
                 return false;
@@ -458,6 +469,9 @@ internal static partial class NativeUIProbe
         catch (Exception statusError) { log.LogError("NATIVE_DECK hide status write failed: " + statusError); }
     }
 
+    private static PropertyInfo draggingDeckBoxProperty;
+    private static MethodInfo isEditingCardsMethod;
+
     // Native hover shows a box's delete button only when it is unlocked; starter loaners stay locked (no card edits),
     // so their delete button is shown here under the same conditions the native hover uses.
     private static void ShowStarterDeleteButton(DeckTrayDeckListContent __instance, CollectionDeckBoxVisual __0)
@@ -466,9 +480,10 @@ internal static partial class NativeUIProbe
         {
             if (!active || !CurrentCollectionScene() || __0 == null || !__0.IsLocked()
                 || NativeUIProjection.HideableLoanerKey(__0.GetDeckID()) == null || !decks.ContainsKey(__0.GetDeckID())
-                || UniversalInputManager.Get()?.IsTouchMode() == true || !__instance.IsModeTryingOrActive()
-                || AccessTools.Property(typeof(DeckTrayReorderableContent), "DraggingDeckBox")?.GetValue(__instance, null) != null
-                || (bool)Required(typeof(DeckTrayDeckListContent), "IsEditingCards").Invoke(__instance, null)) return;
+                || UniversalInputManager.Get()?.IsTouchMode() == true || !__instance.IsModeTryingOrActive()) return;
+            var draggingProp = draggingDeckBoxProperty ?? (draggingDeckBoxProperty = AccessTools.Property(typeof(DeckTrayReorderableContent), "DraggingDeckBox"));
+            var editingMethod = isEditingCardsMethod ?? (isEditingCardsMethod = Required(typeof(DeckTrayDeckListContent), "IsEditingCards"));
+            if (draggingProp?.GetValue(__instance, null) != null || (bool)editingMethod.Invoke(__instance, null)) return;
             __0.ShowDeleteButton(true);
         }
         catch (Exception error) { log.LogWarning("NATIVE_DECK starter delete button: " + error.Message); }
@@ -632,30 +647,45 @@ internal static partial class NativeUIProbe
         return (NetCache.NetCacheDecks)value;
     }
 
+    private static int SessionLoanerCount()
+    {
+        int count = 0;
+        foreach (long id in decks.Keys)
+            if (NativeUIProjection.IsLoanerId(id)) count++;
+        return count;
+    }
     private static IEnumerable<string> SessionLoanerKeys() => decks
         .Where(pair => NativeUIProjection.IsLoanerId(pair.Key)).Select(pair => pair.Value.Id);
     // Shop/test-control seam: null when the live tray (this session's personal decks + bootstrap loaners + one new
     // deck) has room for another personal deck, else the refusal text.
     internal static string PersonalDeckBlocker() =>
-        NativeUIProjection.PersonalDeckBlocker(Profile.CustomDeckCount, SessionLoanerKeys().Count()); // non-copying: shop availability runs it per product
+        NativeUIProjection.PersonalDeckBlocker(Profile.CustomDeckCount, SessionLoanerCount()); // non-copying: shop availability runs it per product
 
     private static IReadOnlyDictionary<long, long> ExpectedRanks() =>
         NativeUIProjection.ExpectedNativeSortOrders(Profile.CustomDecks.Select(deck =>
             new KeyValuePair<long, long>(deck.Id, deck.SortOrder)), SessionLoanerKeys());
 
-    private static NetCache.DeckHeader ExpectedHeader(long id)
+    private static NetCache.DeckHeader ExpectedHeader(long id,
+        IReadOnlyDictionary<long, LocalCustomDeck> drafts = null,
+        IReadOnlyDictionary<long, long> ranks = null)
     {
-        LocalCustomDeck saved = Profile.GetDraft(id);
+        LocalCustomDeck saved = drafts != null ? (drafts.TryGetValue(id, out var found) ? found : null) : Profile.GetDraft(id);
         LocalDeck deck = saved == null ? decks[id] : LocalProfile.LedgerDeck(saved.Name, saved.Hero, saved.Cards, saved.Sideboards, false, saved.Format);
-        return ExpectedHeader(id, deck, saved == null ? "Loaner: " + deck.Name : saved.Name, ExpectedRanks()[id],
-            saved == null ? null : Profile.DeckCosmetics(id));
+        long sortOrder = (ranks ?? ExpectedRanks())[id];
+        return ExpectedHeader(id, deck, saved == null ? "Loaner: " + deck.Name : saved.Name, sortOrder,
+            saved == null ? null : Profile.DeckCosmetics(id), saved?.CardEntries);
     }
 
-    private static bool ExactProjectedHeader(long id)
+    private static bool ExactProjectedHeader(long id,
+        IReadOnlyDictionary<long, LocalCustomDeck> drafts = null,
+        IReadOnlyDictionary<long, long> ranks = null,
+        IReadOnlyDictionary<long, NetCache.DeckHeader> headers = null)
     {
-        NetCache.DeckHeader actual = DeckHeaders().Decks.SingleOrDefault(deck => deck.ID == id);
+        NetCache.DeckHeader actual = headers != null
+            ? (headers.TryGetValue(id, out var found) ? found : null)
+            : DeckHeaders().Decks.SingleOrDefault(deck => deck.ID == id);
         if (actual == null) return false;
-        NetCache.DeckHeader expected = ExpectedHeader(id);
+        NetCache.DeckHeader expected = ExpectedHeader(id, drafts, ranks);
         return actual.ID == expected.ID && actual.Name == expected.Name && actual.CardBack == expected.CardBack
             && actual.CosmeticCoin == expected.CosmeticCoin && actual.RandomCoinUseFavorite == expected.RandomCoinUseFavorite
             && actual.Hero == expected.Hero && actual.UIHeroOverride == expected.UIHeroOverride
@@ -687,7 +717,9 @@ internal static partial class NativeUIProbe
             && deck.CosmeticCoinID == expected.CosmeticCoin && deck.RandomCoinUseFavorite == expected.RandomCoinUseFavorite
             && deck.RandomHeroUseFavorite == expected.RandomHeroUseFavorite && deck.SeasonId == expected.SeasonId
             && deck.BrawlLibraryItemId == expected.BrawlLibraryItemId && deck.NeedsName == expected.NeedsName
-            && deck.SortOrder == expected.SortOrder && deck.UIHeroOverridePremium == expected.UIHeroOverridePremium
+            && deck.SortOrder == expected.SortOrder
+            && string.Equals(deck.UIHeroOverrideCardID ?? "", expected.UIHeroOverride ?? "", StringComparison.Ordinal)
+            && deck.UIHeroOverridePremium == expected.UIHeroOverridePremium
             && deck.PetID == expected.Pet && deck.PetVariantID == expected.PetVariant
             && deck.RandomPetUseFavorite == expected.RandomPetUseFavorite && deck.Locked == expected.Locked
             && deck.GetRuneOrder().SequenceEqual(new[] { expected.Rune1, expected.Rune2, expected.Rune3 });
@@ -726,14 +758,18 @@ internal static partial class NativeUIProbe
         bool synchronizing = false;
         try
         {
-            IReadOnlyDictionary<long, long> ranks = ExpectedRanks();
+            var customs = Profile.CustomDecks;
+            var drafts = customs.ToDictionary(deck => deck.Id);
+            IReadOnlyDictionary<long, long> ranks = NativeUIProjection.ExpectedNativeSortOrders(
+                customs.Select(deck => new KeyValuePair<long, long>(deck.Id, deck.SortOrder)), SessionLoanerKeys());
+            var headers = DeckHeaders().Decks.ToDictionary(deck => deck.ID);
             List<CollectionDeck> working = CollectionManager.Get().GetDecks(DeckType.NORMAL_DECK);
             if (!working.Select(deck => deck.ID).OrderBy(id => id).SequenceEqual(ranks.Keys.OrderBy(id => id)))
                 throw new InvalidOperationException("Native deck set does not match the local library.");
             foreach (CollectionDeck deck in working)
             {
                 CollectionDeck baseDeck = CollectionManager.Get().GetBaseDeck(deck.ID);
-                if (!ExactProjectedDeck(baseDeck, deck.ID) || !ExactProjectedHeader(deck.ID)
+                if (!ExactProjectedDeck(baseDeck, deck.ID) || !ExactProjectedHeader(deck.ID, drafts, ranks, headers)
                     || !SupportedNativeEnvelope(deck) || !SameNativeEnvelopeExceptSort(deck, baseDeck))
                     throw new InvalidOperationException("Native deck changed outside the local reorder transaction: " + deck.ID);
             }
@@ -743,8 +779,8 @@ internal static partial class NativeUIProbe
                 return true;
             }
 
-            long[] orderedIds = working.Where(deck => Profile.GetDraft(deck.ID) != null).Select(deck => deck.ID).ToArray();
-            long[] persistedIds = Profile.CustomDecks.OrderBy(deck => deck.SortOrder).ThenBy(deck => deck.Id)
+            long[] orderedIds = working.Where(deck => drafts.ContainsKey(deck.ID)).Select(deck => deck.ID).ToArray();
+            long[] persistedIds = customs.OrderBy(deck => deck.SortOrder).ThenBy(deck => deck.Id)
                 .Select(deck => deck.Id).ToArray();
             if (!orderedIds.SequenceEqual(persistedIds))
             {

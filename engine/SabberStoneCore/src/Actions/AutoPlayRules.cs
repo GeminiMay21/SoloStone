@@ -46,7 +46,7 @@ namespace SabberStoneCore.Actions
             var stone = c.Hero.Weapon;
             if (stone?.Card.Id != "TLC_460t" || stone.ToBeDestroyed || stone.Durability <= 0) return null;
             sourceId = DarkGifts.RecipeSource(c.Game, sourceId);
-            if (!c.Game.IdEntityDic.TryGetValue(sourceId, out var source) || source is HeroPower) return null;
+            if (!c.Game.IdEntityDic.TryGetValue(sourceId, out var source)) return null;
             // Reserve once per Discover before nested work or retained-card delivery.
             stone.Damage++;
             return stone;
@@ -103,6 +103,7 @@ namespace SabberStoneCore.Actions
             int previous = c[Active], automatic = c[Generic.AutomaticDecisionTag];
             var pending = c.Choice;
             c[Active] = 1; c[Generic.AutomaticDecisionTag] = 1; c.Choice = null;
+            int shudderCast = ShudderblockRules.PropagateCast(card, source);
             game.TaskQueue.StartEvent();
             IDisposable effectPlay = null;
             try
@@ -134,7 +135,7 @@ namespace SabberStoneCore.Actions
                         c.GraveyardZone.Add(spell);
                         return false;
                     }
-                    Generic.CastAutomaticSpell(c, game, spell, target, mode);
+                    Generic.CastAutomaticSpell(c, game, spell, target, mode, caster: source);
                 }
                 else
                 {
@@ -174,6 +175,7 @@ namespace SabberStoneCore.Actions
             }
             finally
             {
+                ShudderblockRules.ClearCast(card, shudderCast);
                 if (game.History) game.PowerHistory.ClearAutoChoice();
                 effectPlay?.Dispose();
                 game.TaskQueue.EndEvent();

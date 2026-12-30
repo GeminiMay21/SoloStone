@@ -68,8 +68,10 @@ static partial class Program
             FinalRoundHealth(temp);
             LastRoundTests(temp);
             LinuxTests(temp);
+            SteamDeckTests(temp);
             ElevationSourceRegressions();
             LaunchHandshakeTests(temp);
+            LoaderHygieneTests(temp);
             ConfigRepairTests(temp);
             PreflightRegressions(temp);
             AppOnlyPreflight(temp);

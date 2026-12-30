@@ -69,6 +69,62 @@ foreach (string pair in nativeAlternatives)
     if (!resolved) throw new Exception("Client " + clientLine + " cannot resolve " + string.Join(" ", columns));
 }
 Console.WriteLine("PASS " + clientLine + " exact alternatives (" + nativeAlternatives.Length + ")");
+var enumValueRows = File.ReadLines(manifestPath)
+    .Where(row => row.StartsWith("V\t", StringComparison.Ordinal)).ToArray();
+if (enumValueRows.Length == 0) throw new Exception("The binding manifest has no pinned client enum values");
+{
+    var clientAssemblies = new Dictionary<string, (PEReader Pe, MetadataReader Reader)>(StringComparer.OrdinalIgnoreCase);
+    try
+    {
+        foreach (string dll in Directory.GetFiles(gameReferences, "*.dll"))
+        {
+            var pe = new PEReader(File.OpenRead(dll));
+            if (!pe.HasMetadata) { pe.Dispose(); continue; }
+            var reader = pe.GetMetadataReader();
+            clientAssemblies[reader.GetString(reader.GetAssemblyDefinition().Name)] = (pe, reader);
+        }
+        var enumMismatches = new List<string>();
+        foreach (string row in enumValueRows)
+        {
+            var columns = row.Split('\t');
+            if (columns.Length != 5) { enumMismatches.Add("unreadable enum row: " + row); continue; }
+#if SOLOSTONE_MACOS
+            if (columns[2] == "PowerSource") continue;
+#endif
+            if (!clientAssemblies.TryGetValue(columns[1], out var target))
+            { enumMismatches.Add("Client " + clientLine + " missing assembly for " + row.Replace('\t', ' ')); continue; }
+            var reader = target.Reader;
+            var owner = reader.TypeDefinitions
+                .Where(handle => pairSignatures.GetTypeFromDefinition(reader, handle, 0) == columns[2])
+                .Select(reader.GetTypeDefinition).ToArray();
+            if (owner.Length != 1)
+            { enumMismatches.Add("Client " + clientLine + " missing enum " + columns[2] + " (" + columns[1] + ")"); continue; }
+            var field = owner[0].GetFields().Select(reader.GetFieldDefinition)
+                .SingleOrDefault(candidate => reader.GetString(candidate.Name) == columns[3]
+                    && (candidate.Attributes & FieldAttributes.Literal) != 0 && !candidate.GetDefaultValue().IsNil);
+            if (field.Equals(default(FieldDefinition)))
+            { enumMismatches.Add("Client " + clientLine + " missing enum member " + columns[2] + "." + columns[3]); continue; }
+            var constant = reader.GetConstant(field.GetDefaultValue());
+            var blob = reader.GetBlobReader(constant.Value);
+            string actual = constant.TypeCode switch {
+                ConstantTypeCode.SByte => blob.ReadSByte().ToString(System.Globalization.CultureInfo.InvariantCulture),
+                ConstantTypeCode.Byte => blob.ReadByte().ToString(System.Globalization.CultureInfo.InvariantCulture),
+                ConstantTypeCode.Int16 => blob.ReadInt16().ToString(System.Globalization.CultureInfo.InvariantCulture),
+                ConstantTypeCode.UInt16 => blob.ReadUInt16().ToString(System.Globalization.CultureInfo.InvariantCulture),
+                ConstantTypeCode.Int32 => blob.ReadInt32().ToString(System.Globalization.CultureInfo.InvariantCulture),
+                ConstantTypeCode.UInt32 => blob.ReadUInt32().ToString(System.Globalization.CultureInfo.InvariantCulture),
+                ConstantTypeCode.Int64 => blob.ReadInt64().ToString(System.Globalization.CultureInfo.InvariantCulture),
+                ConstantTypeCode.UInt64 => blob.ReadUInt64().ToString(System.Globalization.CultureInfo.InvariantCulture),
+                _ => "unknown"
+            };
+            if (actual != columns[4])
+                enumMismatches.Add("Client " + clientLine + " enum value mismatch: " + columns[2] + "." + columns[3] + "=" + columns[4] + " (client has " + actual + ")");
+        }
+        if (enumMismatches.Count != 0) throw new Exception(string.Join("\n", enumMismatches));
+    }
+    finally { foreach (var entry in clientAssemblies.Values) entry.Pe.Dispose(); }
+}
+Console.WriteLine("PASS " + clientLine + " client enum values (" + enumValueRows.Length + ")");
 
 var pickerCollection = MethodSignature(gameMetadata, "DeckPickerTrayDisplay", "NavigateToCollectionManager",
     Array.Empty<string>(), "Void", signatures);
@@ -95,7 +151,8 @@ if (!Calls(game, gameMetadata, pageLocks).Contains(("CollectionCardVisual", "Sho
     || !Calls(game, gameMetadata, loadAllOptions).Contains(("LocalOptions", "LoadLine"))
     || !Calls(game, gameMetadata, Method(gameMetadata, "CollectionDeckTray", "SaveCurrentDeck")).Contains(("CollectionDeckTray", "SaveDeck"))
     || !Calls(game, gameMetadata, Method(gameMetadata, "CollectionDeckTray", "SaveDeck")).Contains(("CollectionDeck", "SendChanges"))
-    || !Calls(plugin, pluginMetadata, Method(pluginMetadata, "NativeUIProbe", "SaveLocalDraft")).Contains(("NativeUIProbe", "IsNameOnlyDraftSave")))
+    || !Calls(plugin, pluginMetadata, Method(pluginMetadata, "NativeUIProbe", "SaveLocalDraft")).Contains(("NativeUIProbe", "IsNameOnlyDraftSave"))
+    || !Calls(plugin, pluginMetadata, Method(pluginMetadata, "NativeUIProbe", "SaveLocalDraft")).Contains(("NativeUIProbe", "IsUnchangedDraft")))
     throw new Exception("Collection lock, local options, or Done save call path changed.");
 
 MethodSignature(gameMetadata, "Hearthstone.UI.PopupRoot", "ApplyPopupRendering", new[] { "UnityEngine.Transform",
@@ -395,7 +452,9 @@ var hooks = new[] {
     ("GameMenu", "GetButtons", "NativeReportUI", "ListRow"),
     ("GameMenu", "Show", "NativeReportUI", "PrepareMenu"),
     ("GameMenu", "LayoutMenu", "NativeReportUI", "FitMenu"),
-    ("BnetBar", "HandleEscapeKey", "NativeReportUI", "BeforeEscape"),
+    ("BnetBar", "PositionBGGuideAndCurrencyFrame", "NativeBugButton", "BesideTheGear"),
+    ("BnetBarMenuButton", "ShowGameMenuTooltip", "NativeBugButton", "Tooltip"),
+    ("BnetBarMenuButton", "Update", "NativeBugButton", "SuppressCloneUpdate"),
     ("BnetBar", "HandleEscapeKey", "NativeStatsScreen", "BeforeEscape"),
     ("BnetBar", "HandleEscapeKey", "NativeProfileSelector", "BeforeEscape"),
     ("MulliganManager", "IsCoinCard", "ClientBridge", "RecognizeStartingCoin"),
@@ -425,6 +484,17 @@ var hooks = new[] {
     ("RemoteActionHandler", "CanReceiveEnemyEmote", "NativeNpcPresence", "CanReceiveEnemyEmote"),
     ("Player", "UpdateName", "NativeNpcPresence", "UpdateOpponentName"),
     ("DeckRule_CountCopiesOfEachCard", "GetCopiesInDeck", "NativeUIProbe", "LocalDeckCopyCount"),
+    ("DeckRule_IsClassCardOrNeutral", "Filter", "NativeTouristDeckRules", "LocalClassRuleFilter"),
+    ("DeckRule_IsClassCardOrNeutral", "CanAddToDeck", "NativeTouristDeckRules", "LocalClassRuleCanAdd"),
+    ("DeckRule_IsClassCardOrNeutral", "IsDeckValid", "NativeTouristDeckRules", "LocalClassRuleDeckValid"),
+    ("DeckRule_TouristLimit", "CanAddToDeck", "NativeTouristDeckRules", "LocalTouristLimitCanAdd"),
+    ("DeckRule_TouristLimit", "IsDeckValid", "NativeTouristDeckRules", "LocalTouristLimitDeckValid"),
+    ("DeckRuleset", "Filter", "NativeTouristDeckRules", "LocalRulesetFilter"),
+    ("DeckRuleset", "CanAddToDeck", "NativeTouristDeckRules", "LocalRulesetCanAddSingle"),
+    ("DeckRuleset", "CanAddToDeck", "NativeTouristDeckRules", "LocalRulesetCanAddList"),
+    ("DeckRuleset", "IsDeckValid", "NativeTouristDeckRules", "LocalRulesetDeckValid"),
+    ("CollectionDeck", "CanAddCard", "NativeUIProbe", "EnforcePersonalCopyLimit"),
+    ("CollectionManager", "StartEditingDeck", "NativeTouristDeckRules", "LogEditingDeckRuleset"),
     ("BnetBarMenuButton", "UpdateHighlight", "NativeUIProbe", "HiddenMenuHighlight"),
     ("Options", "GetBoolImpl", "NativeUIProbe", "OnboardingOption"),
     ("Options", "SetBool", "NativeUIProbe", "MarkRemoveCardTipSeen"),
@@ -725,6 +795,16 @@ foreach (var (typeName, methodName, patchType, patchName) in hooks)
             Variant(2, "EntityDef", "TAG_PREMIUM"), "CanCraftCardResult", signatures),
         ("CraftingUI", "IsCraftingEventForCardActive") => MethodSignature(gameMetadata, typeName, methodName,
             Variant(2, "String", "TAG_PREMIUM", "Boolean&"), "Boolean", signatures),
+        ("DeckRuleset", "Filter") => MethodSignature(gameMetadata, typeName, methodName,
+            new[] { "EntityDef", "CollectionDeck", "DeckRule&", "RuleType[]" }, "Boolean", signatures),
+        ("DeckRuleset", "CanAddToDeck") when patchName == "LocalRulesetCanAddSingle" => MethodSignature(gameMetadata, typeName, methodName,
+            Variant(2, "EntityDef", "TAG_PREMIUM", "CollectionDeck", "RuleInvalidReason&", "DeckRule&", "RuleType[]"), "Boolean", signatures),
+        ("DeckRuleset", "CanAddToDeck") when patchName == "LocalRulesetCanAddList" => MethodSignature(gameMetadata, typeName, methodName,
+            Variant(2, "EntityDef", "TAG_PREMIUM", "CollectionDeck", "List`1<RuleInvalidReason>&", "List`1<DeckRule>&", "RuleType[]"), "Boolean", signatures),
+        ("DeckRuleset", "IsDeckValid") => MethodSignature(gameMetadata, typeName, methodName,
+            new[] { "CollectionDeck", "IList`1<DeckRuleViolation>&", "RuleType[]" }, "Boolean", signatures),
+        ("CollectionDeck", "CanAddCard") => MethodSignature(gameMetadata, typeName, methodName,
+            Variant(2, "EntityDef", "TAG_PREMIUM", "RuleType[]"), "Boolean", signatures),
         // #185: the idle-kick patch selects the parameterless overload with Type.EmptyTypes, so the pinned client
         // must keep exactly instance void CheckInactivity() — a new overload or a signature change is a drift this
         // check names, not a silent patch onto whatever still matches the bare name.
@@ -890,9 +970,29 @@ foreach (string option in new[] { "HAS_SEEN_MULLIGAN", "HAS_SEEN_THE_COIN", "HAS
 if (TryEnumValue(gameMetadata, "ServerOptionFlag", "HAS_REMOVED_CARD_FROM_DECK") is not null
     && TryEnumValue(gameMetadata, "ServerOptionFlag", "HAS_REMOVED_CARD_FROM_DECK") != 68)
     failures.Add("ServerOptionFlag::HAS_REMOVED_CARD_FROM_DECK is no longer flag 68: re-check the remove-card tip persistence");
-foreach (string option in new[] { "HAS_SEEN_FORGE", "HAS_SEEN_FORGE_REVAMP", "HAS_SEEN_FORGE_REVAMP_UNDERGROUND" })
-    if (TryEnumValue(gameMetadata, "Option", option) == null)
-        failures.Add("Option::" + option + " missing (Arena first-visit slides are suppressed through it)");
+// #779: Option numbers differ between the client lines, so the plugin looks each option up by name (ClientEnum.Named).
+var pluginStrings = UserStrings(pluginMetadata);
+foreach (string option in new[] { "GFX_WIDTH", "GFX_HEIGHT", "GFX_TARGET_FRAME_RATE", "LAST_CUSTOM_DECK_CHOSEN", "FORMAT_TYPE",
+    "SPECTATOR_OPEN_JOIN", "HAS_DISABLED_PREMIUMS_THIS_DRAFT", "HAS_SEEN_FORGE", "HAS_SEEN_FORGE_REVAMP", "HAS_SEEN_FORGE_REVAMP_UNDERGROUND" })
+{
+    if (TryEnumValue(gameMetadata, "Option", option) == null) failures.Add("Option::" + option + " missing from the client");
+    if (!pluginStrings.Contains(option)) failures.Add("Option::" + option + " is not looked up by name in the built plugin");
+}
+foreach (var method in pluginMetadata.MethodDefinitions.Select(pluginMetadata.GetMethodDefinition).Where(method => method.RelativeVirtualAddress != 0))
+{
+    int lookups = 0;
+    foreach (var (op, target) in Instructions(plugin, method))
+    {
+        if (op != OpCodes.Call && op != OpCodes.Callvirt) continue;
+        if (GivesOption(pluginMetadata, target, pairSignatures)) lookups++;
+        else if (TakesOption(pluginMetadata, target, pairSignatures) && --lookups < 0)
+        {
+            failures.Add(pluginMetadata.GetString(pluginMetadata.GetTypeDefinition(method.GetDeclaringType()).Name) + "."
+                + pluginMetadata.GetString(method.Name) + " passes the client an Option number baked in at build time; use ClientEnum.Named");
+            break;
+        }
+    }
+}
 var finalizer = Method(pluginMetadata, "NativeUIProbe", "FinishLocalReorder");
 var finalizerSignature = finalizer.DecodeSignature(signatures, (object)null);
 var finalizerParameters = Parameters(pluginMetadata, finalizer);
@@ -2162,8 +2262,22 @@ try
 catch (Exception error) { failures.Add("Dungeon Run: the plugin's run mode glue changed: " + error.Message); }
 PackHookIlChecks.Run(gameReferences, (ok, message) => { if (!ok) failures.Add(message); });
 TouchUiTranspilerChecks.Run(gameReferences, (ok, message) => { if (!ok) failures.Add(message); });
+using (var imgui = new PEReader(File.OpenRead(Path.Combine(gameReferences, "UnityEngine.IMGUIModule.dll"))))
+{
+    var imguiMetadata = imgui.GetMetadataReader();
+    foreach (string accessor in new[] { "get_font", "set_font" })
+    {
+        var method = imguiMetadata.TypeDefinitions.Select(imguiMetadata.GetTypeDefinition)
+            .Single(t => imguiMetadata.GetString(t.Namespace) == "UnityEngine" && imguiMetadata.GetString(t.Name) == "GUISkin")
+            .GetMethods().Select(imguiMetadata.GetMethodDefinition)
+            .SingleOrDefault(m => imguiMetadata.GetString(m.Name) == accessor);
+        if (method.Equals(default(MethodDefinition)) || method.RelativeVirtualAddress == 0
+            || (method.Attributes & MethodAttributes.MemberAccessMask) != MethodAttributes.Public)
+            failures.Add("UnityEngine.GUISkin." + accessor + " must be a public method with a body for CJK/Thai IMGUI font borrowing");
+    }
+}
 if (failures.Count != 0) throw new Exception(string.Join("\n", failures));
-Console.WriteLine("PASS native pack, deck, reward, crafting and onboarding hooks, scoped login sites, card audit APIs and reconcile contract against pinned metadata");
+Console.WriteLine("PASS native pack, deck, reward, crafting and onboarding hooks, scoped login sites, card audit APIs, GUISkin font accessors and reconcile contract against pinned metadata");
 
 static IEnumerable<MethodDefinitionHandle> CallHandles(PEReader pe, MethodDefinition method) =>
     Instructions(pe, method).Where(instruction => (instruction.Op == OpCodes.Call || instruction.Op == OpCodes.Callvirt)
@@ -2341,6 +2455,25 @@ static FieldDefinitionHandle FieldHandle(MetadataReader reader, string typeName,
 {
     return reader.TypeDefinitions.Select(reader.GetTypeDefinition).Where(t => reader.GetString(t.Name) == typeName)
         .SelectMany(type => type.GetFields()).Single(field => reader.GetString(reader.GetFieldDefinition(field).Name) == fieldName);
+}
+// A plugin call that returns an Option: ClientEnum.Named<Option>, or a plugin member that wraps it.
+static bool GivesOption(MetadataReader reader, EntityHandle call, TypeNames signatures) => call.Kind switch {
+    HandleKind.MethodSpecification => reader.GetMethodSpecification((MethodSpecificationHandle)call) is var generic
+        && generic.Method.Kind == HandleKind.MethodDefinition
+        && reader.GetString(reader.GetMethodDefinition((MethodDefinitionHandle)generic.Method).Name) == "Named"
+        && generic.DecodeSignature(signatures, (object)null).SequenceEqual(new[] { "Option" }),
+    HandleKind.MethodDefinition => reader.GetMethodDefinition((MethodDefinitionHandle)call).DecodeSignature(signatures, (object)null).ReturnType == "Option",
+    _ => false
+};
+// A client call that takes an Option: a parameter of that type, or an entry of a map keyed by it.
+static bool TakesOption(MetadataReader reader, EntityHandle call, TypeNames signatures)
+{
+    if (call.Kind == HandleKind.MethodSpecification) call = reader.GetMethodSpecification((MethodSpecificationHandle)call).Method;
+    if (call.Kind != HandleKind.MemberReference) return false;
+    var member = reader.GetMemberReference((MemberReferenceHandle)call);
+    var parameters = member.DecodeMethodSignature(signatures, (object)null).ParameterTypes;
+    return parameters.Contains("Option") || parameters.Contains("!0") && member.Parent.Kind == HandleKind.TypeSpecification
+        && signatures.GetTypeFromSpecification(reader, null, (TypeSpecificationHandle)member.Parent, 0).Contains("<Option,");
 }
 static HashSet<string> UserStrings(MetadataReader reader)
 {

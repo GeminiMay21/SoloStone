@@ -63,7 +63,15 @@ namespace SabberStoneCore.CardSets
 			// --------------------------------------------------------
 			cards.Add("LOOT_056", new CardDef(new Power
 			{
-				DeathrattleTask = new AddCardTo("LOOT_056", EntityType.DECK)
+				DeathrattleTask = new CustomTask((g, c, s, t, stack) =>
+				{
+					var owner = (s as Enchantment)?.Target ?? s as IPlayable;
+					if (owner == null || c.DeckZone.IsFull) return;
+					using var historyShuffle = g.Facts.Shuffle(c.Id);
+					var copy = Entity.FromCard(c, owner.Card);
+					copy[GameTag.DISPLAYED_CREATOR] = s.Id;
+					Generic.ShuffleIntoDeck(c, s, copy, revealGenerated: true);
+				})
 			}));
 
 			// ----------------------------------------- MINION - DRUID
@@ -977,16 +985,7 @@ namespace SabberStoneCore.CardSets
 				{
 					TriggerSource = TriggerSource.HERO,
 					TriggerActivation = TriggerActivation.HAND,
-					SingleTask = ComplexTask.Create(
-						new GetGameTagTask(GameTag.TAG_SCRIPT_DATA_NUM_1, EntityType.SOURCE),
-						new GetEventNumberTask(1),
-						new MathNumberIndexTask(0, 1, MathOperation.ADD),
-						new SetGameTagNumberTask(GameTag.TAG_SCRIPT_DATA_NUM_1, EntityType.SOURCE),
-						new GetGameTagTask(GameTag.TAG_SCRIPT_DATA_NUM_2, EntityType.SOURCE, 0, 1),
-						new NumberConditionTask(RelaSign.GEQ),
-						new FlagTask(true, ComplexTask.Create(
-							new SetGameTagTask(GameTag.TAG_SCRIPT_DATA_NUM_1, 0, EntityType.SOURCE),
-							new ChangeEntityTask("LOOT_091t1"))))
+					SingleTask = ComplexTask.ProgressSpellStoneUpdateUsingEventNumber("LOOT_091t1")
 				}
 			}));
 
@@ -1118,16 +1117,7 @@ namespace SabberStoneCore.CardSets
 				{
 					TriggerSource = TriggerSource.HERO,
 					TriggerActivation = TriggerActivation.HAND,
-					SingleTask = ComplexTask.Create(
-						new GetGameTagTask(GameTag.TAG_SCRIPT_DATA_NUM_1, EntityType.SOURCE),
-						new GetEventNumberTask(1),
-						new MathNumberIndexTask(0, 1, MathOperation.ADD),
-						new SetGameTagNumberTask(GameTag.TAG_SCRIPT_DATA_NUM_1, EntityType.SOURCE),
-						new GetGameTagTask(GameTag.TAG_SCRIPT_DATA_NUM_2, EntityType.SOURCE, 0, 1),
-						new NumberConditionTask(RelaSign.GEQ),
-						new FlagTask(true, ComplexTask.Create(
-							new SetGameTagTask(GameTag.TAG_SCRIPT_DATA_NUM_1, 0, EntityType.SOURCE),
-							new ChangeEntityTask("LOOT_091t2"))))
+					SingleTask = ComplexTask.ProgressSpellStoneUpdateUsingEventNumber("LOOT_091t2")
 				}
 			}));
 

@@ -288,6 +288,16 @@ namespace SabberStoneCore.Model.Entities
                     || t == GameTag.ALTERNATE_MOUSE_OVER_CARD || t == GameTag.ENCHANTMENT_BANNER_TEXT
                     || (int)t == 4239 || (int)t == 4240
                     || t == GameTag.PREPARED || t == GameTag.IS_USING_PREPARE_OPTION || t == GameTag.PREPARE_REVEALED
+                    || t == Actions.StarshipRules.StarshipTag || t == Actions.StarshipRules.LaunchpadTag
+                    || t == Actions.StarshipRules.LaunchpadAbilityTag || t == Actions.StarshipRules.LaunchCostDiscountTag
+                    || t == Actions.StarshipRules.LaunchTriggerTag || t == Actions.StarshipRules.IsRelaunchedTag
+                    || t == Actions.StarshipRules.HideHealthNumberTag || t == Actions.StarshipRules.HideAttackNumberTag
+                    || t == GameTag.TITAN
+                    || t == GameTag.TITAN_ABILITY_USED_1 || t == GameTag.TITAN_ABILITY_USED_2
+                    || t == GameTag.TITAN_ABILITY_USED_3 || t == Actions.TitanRules.FourthUnavailable
+                    || t == Actions.TitanRules.AbilityLocked
+                    || t == Actions.LocationRules.UldirBloodPip || t == Actions.LocationRules.UldirFrostPip
+                    || t == Actions.LocationRules.UldirUnholyPip
                     || ((t == GameTag.QUEST_REWARD_DATABASE_ID || t == GameTag.REPEATABLE)
                         && this is Spell && QuestDefinition.TryGet(Card.AssetId, out _))))
 					if (value + (AuraEffects?[t] ?? 0) != this[t])
@@ -357,6 +367,11 @@ namespace SabberStoneCore.Model.Entities
                 ? previous.ChooseOnePlayables : null;
 
 			tags = tags ?? new EntityData();
+			if (game.TryRunScriptDataNum1(controller, card.Id, out int scriptDataNum1)
+				&& !tags.ContainsKey(GameTag.TAG_SCRIPT_DATA_NUM_1))
+			{
+				tags[GameTag.TAG_SCRIPT_DATA_NUM_1] = scriptDataNum1;
+			}
             if (Actions.TitansAnomalyRules.Golden(controller.Game, card)) tags[GameTag.PREMIUM] = 1;
 			//tags[GameTag.CARD_ID] = card.AssetId;
 

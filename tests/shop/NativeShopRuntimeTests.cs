@@ -96,8 +96,10 @@ partial class NativeBundleHarness
     private sealed class Service {
         internal readonly Dictionary<long, ProductInfo> Infos = new();
         internal readonly Dictionary<long, ProductDataModel> Models = new();
-        internal ProductDataModel GetProductDataModel(long pmt) => Models.TryGetValue(pmt, out var model) ? model : null;
-        internal void UpdateProductStatus() => UpdateAvailability(new ProductCatalog());
+        internal int ModelLookups, StatusCalls;
+        internal ProductCatalog Catalog => new();
+        internal ProductDataModel GetProductDataModel(long pmt) { ModelLookups++; return Models.TryGetValue(pmt, out var model) ? model : null; }
+        internal void UpdateProductStatus() { StatusCalls++; UpdateAvailability(new ProductCatalog()); }
         internal void SetProduct(Network.Bundle bundle) {
             long pmt = bundle.PMTProductID.Value;
             if (!Infos.TryGetValue(pmt, out var info)) Infos[pmt] = info = new ProductInfo { Description = bundle.DisplayDescription };
@@ -137,10 +139,19 @@ partial class NativeBundleHarness
     private sealed class Tab { internal string Id; }
     private static object Read(ProductInfo info, string name) => name == "m_vcPrices" ? info.Prices : throw new Exception(name);
     private static NativeShopConfirmation confirmation = null; // Fallback local confirmation never opens in the click flow.
+    private static AlertPopup.PopupInfo localConfirmation;
     // #57 deck kit question: production AskDeckKit raises a native AlertPopup; the double records the question.
     private static readonly NativeShopKitChoice kits = new();
     private static AlertPopup.PopupInfo kitQuestion;
+    private static object kitHooked;
+    private static ProductDataModel kitProduct;
+    private static readonly NativeShopKitRelease kitRelease = new();
     private static string purchaseKit;
+    private static bool opening;
+    private static Box openingBox;
+    private static Box.State previousBoxState;
+    private static Transaction pendingAckTransaction;
+    private static object pendingAckCollection;
     private static readonly List<(long Pmt, string Kit, int Price)> kitQuestions = new();
     private static void AskDeckKit(ProductDataModel product, LocalShopProduct local, LocalDeckKit kit, int price)
     { kits.Ask(product.PmtId, price, kit); kitQuestions.Add((product.PmtId, kit.Id, price)); }
@@ -207,6 +218,7 @@ partial class NativeBundleHarness
         internal readonly List<AlertPopup.PopupInfo> Shown = new();
         internal Action BeforeShow;
         internal bool ShowUniquePopup(AlertPopup.PopupInfo info) { BeforeShow?.Invoke(); Shown.Add(info); return true; }
+        internal void DismissAlertOrRemoveFromQueue(string id) { }
     }
     private static class GameStrings { internal static string Get(string key) => key; }
     // Production ThemeNotice asks HubTheme whether the box takes the theme live; here it only records the request.
@@ -259,12 +271,8 @@ partial class NativeBundleHarness
     private static void Refuse(string reason) => refusals.Add(reason);
     private static void Trace(string reason) { }
     private static void RecoverStep(string name, Action action) { try { action(); } catch (Exception e) { Fail(name, e); } }
-    private static void RecoverUI() {
-        auth?.Hide(); auth = null; transaction = null; collectionPurchase = null;
-        var store = StoreManager.Get(); store.Active = null; store.Pending = null; store.Blocked = false;
-    }
     private static void RefreshWallet() { }
-    private static bool ready = true, seeded = true, committed, successSent, resultShown;
+    private static bool ready = true, seeded = true, committed, successSent, resultShown, purchaseRefreshed;
     private static long sequence, purchasePrice;
     private static int purchaseQuantity = 1;
     // Production RefreshPackStepperAfterPurchase asks the open page's native stepper again; the double counts the asks.
@@ -273,6 +281,11 @@ partial class NativeBundleHarness
     private static float purchaseBegan;
     private static string purchaseFailure;
     private static LocalPurchaseReceipt purchaseReceipt;
+    private static bool asyncPurchaseCommit;
+    private static System.Threading.Tasks.Task<LocalProfile.CommitWriteResult> purchaseCommitTask;
+    private static LocalProfile.PreparedPurchase preparedPurchase;
+    private static LocalProfile preparedProfile;
+    private static object purchasePreviousLedger;
     private static readonly NativeShopPurchase purchases = new();
     private static readonly HashSet<BuyProductEventArgs> requests = new();
     private static Transaction transaction;
@@ -292,18 +305,24 @@ partial class NativeBundleHarness
         internal long PmtProductId; internal CurrencyType PaymentCurrency; internal int Quantity;
         internal BuyProductEventArgs(long id, CurrencyType currency, int quantity, bool show) { PmtProductId = id; PaymentCurrency = currency; Quantity = quantity; }
     }
+    private enum ShopType { GENERAL_STORE }
+    private sealed class Box { internal enum State { CLOSED } }
     private sealed class Shop { internal static bool Open = true; internal static Shop Get() => new(); internal bool IsOpen() => Open; }
     private sealed class StoreManager {
         internal static readonly StoreManager Instance = new();
         internal static StoreManager Get() => Instance;
         internal Transaction Active; internal object Pending;
         internal bool Blocked, ThrowOnBlock;
-        internal int OrphanPopups, Failures, Acks;
+        internal int OrphanPopups, Failures, Acks, SuccessAcks;
         internal readonly Dictionary<string, Delegate> Listeners = new() {
             ["OnSuccessfulPurchase"] = null, ["OnSuccessfulPurchaseAck"] = null, ["OnFailedPurchaseAck"] = null };
-        internal StoreManager() { Listeners["OnFailedPurchaseAck"] = (Action<object, PaymentMethod>)((_, _) => Acks++); }
+        internal StoreManager() {
+            Listeners["OnFailedPurchaseAck"] = (Action<object, PaymentMethod>)((_, _) => Acks++);
+            Listeners["OnSuccessfulPurchaseAck"] = (Action<object, PaymentMethod>)((_, _) => SuccessAcks++);
+        }
         internal void BlockStoreInterface() { Blocked = true; if (ThrowOnBlock) throw new IOException("start failed"); }
         internal void UnblockStoreInterface() => Blocked = false;
+        internal void HideStore(ShopType type) { }
     }
     private sealed class PurchaseAuthWindow {
         internal bool IsLoaded = true, IsShown;
@@ -952,6 +971,421 @@ partial class NativeBundleHarness
                 && !state.IsFresh(p1, l1, new object(), v1, 3) && !state.IsFresh(p1, l1, s1, new object(), 3) && !state.IsFresh(p1, l1, s1, v1, 4),
                 "freshness needs the same profile, ledger, shop, service and catalogue version");
             state.Invalidate(); check(!state.IsFresh(p1, l1, s1, v1, 3), "invalidated until the next complete rebuild");
+
+            // Scoped RefreshAfterPurchase preserves unchanged models' exact PriceDataModel instances.
+            RefreshPrices();
+            var priceRefsBefore = NativeShopPurchase.Products.ToDictionary(p => p.Id, p => products.GetProductDataModel(NativeShopPurchase.PmtId(p)).Prices[0]);
+            var beforeLedger = Profile.LedgerIdentity;
+            var packReceipt = new NativeShopPurchase().Commit(Profile, Profile.PurchaseSequence + 5000, NativeShopPurchase.PmtId(pack), "XSH", 1, Profile.PurchasePrice(pack.Id));
+            RefreshAfterPurchase(packReceipt, beforeLedger);
+            check(!RefreshNeeded(), "scoped pack refresh keeps catalogue fresh without a full rebuild");
+            check(NativeShopPurchase.Products.All(p => ReferenceEquals(priceRefsBefore[p.Id], products.GetProductDataModel(NativeShopPurchase.PmtId(p)).Prices[0])),
+                "scoped pack refresh does not replace unchanged PriceDataModel instances");
+
+            // Async two-phase purchase commit parity (commit succeeds on worker and applies cleanly on main thread).
+            asyncPurchaseCommit = true;
+            try
+            {
+                Time.realtimeSinceStartup += 1;
+                int goldBeforeAsync = Profile.Gold, packsBeforeAsync = Profile.UnopenedPacks;
+                long seqBeforeAsync = Profile.PurchaseSequence;
+                int goldAfterExpected = goldBeforeAsync - Profile.PurchasePrice(pack.Id);
+                Click(pack);
+                TickPurchase(); // Prepares & starts worker task.
+                check(purchaseCommitTask != null && preparedProfile == Profile && !committed && !successSent && Profile.HasCommitInFlight,
+                    "async purchase reserves exclusive commit ownership before completing");
+                bool competingRejected = false;
+                try { Profile.CommitChange(next => true); }
+                catch (InvalidOperationException) { competingRejected = true; }
+                check(competingRejected, "competing synchronous commit refused while async purchase is in flight");
+                check(!Profile.FlushSeen(), "FlushSeen defers while async purchase is in flight");
+                check(purchaseCommitTask.Wait(10000), "async purchase worker finished");
+                TickPurchase(); // Applies committed result; harness Method() throws before successSent.
+                check(committed && !successSent && purchaseCommitTask == null && preparedPurchase == null && preparedProfile == null
+                    && !Profile.HasCommitInFlight
+                    && Profile.Gold == goldAfterExpected
+                    && Profile.UnopenedPacks == packsBeforeAsync + 1
+                    && Profile.PurchaseSequence == seqBeforeAsync + 1,
+                    "async two-phase purchase commits atomically and matches sync invariants");
+                int statusBeforeRetry = products.StatusCalls, lookupsBeforeRetry = products.ModelLookups;
+                TickPurchase(); // Retry after commit must never double-debit or repeat full refresh.
+                check(products.StatusCalls == statusBeforeRetry && products.ModelLookups == lookupsBeforeRetry,
+                    "pre-dispatch retry skipped repeated projection/catalogue refresh for current ledger");
+                check(Profile.Gold == goldAfterExpected
+                    && Profile.UnopenedPacks == packsBeforeAsync + 1
+                    && Profile.PurchaseSequence == seqBeforeAsync + 1,
+                    "async purchase retry after commit does not double-debit");
+                var asyncTx = transaction;
+                auth.Response(true, asyncTx);
+
+                // Pre-swap File.Replace failure leaves old bytes on disk: async purchase fails cleanly without divergence.
+                Time.realtimeSinceStartup += 1;
+                int goldBeforePreSwap = Profile.Gold, packsBeforePreSwap = Profile.UnopenedPacks;
+                byte[] bytesBeforePreSwap = File.ReadAllBytes(Profile.FilePath);
+                LocalProfile.CommitFaultHook = at => { if (at == "replace") throw new IOException("simulated pre-swap failure"); };
+                try
+                {
+                    Click(pack);
+                    TickPurchase();
+                    check(purchaseCommitTask != null && Task.WhenAny(purchaseCommitTask, Task.Delay(10000)).GetAwaiter().GetResult() == purchaseCommitTask,
+                        "pre-swap failed async purchase worker finished");
+                    TickPurchase();
+                    check(!committed && !Profile.HasCommitInFlight && !Profile.HasCommitDiverged
+                        && Profile.Gold == goldBeforePreSwap && Profile.UnopenedPacks == packsBeforePreSwap
+                        && bytesBeforePreSwap.SequenceEqual(File.ReadAllBytes(Profile.FilePath))
+                        && auth != null && transaction != null,
+                        "pre-swap File.Replace failure leaves profile unchanged and retryable without divergence");
+                    var failTx = transaction;
+                    auth.Response(false, failTx);
+                }
+                finally { LocalProfile.CommitFaultHook = null; }
+
+                // Partial File.Replace recovery on async purchase verifies recovered bytes and applies cleanly without divergence.
+                Time.realtimeSinceStartup += 1;
+                string livePath = Profile.FilePath;
+                int goldBeforeFault = Profile.Gold, packsBeforeFault = Profile.UnopenedPacks;
+                LocalProfile.CommitFaultHook = at => {
+                    if (at != "replace") return;
+                    File.Delete(livePath);
+                    throw new IOException("simulated partial replace");
+                };
+                try
+                {
+                    Click(pack);
+                    TickPurchase();
+                    check(purchaseCommitTask != null && purchaseCommitTask.Wait(10000), "recovered async purchase worker finished");
+                    TickPurchase();
+                    check(committed && !Profile.HasCommitInFlight && !Profile.HasCommitDiverged
+                        && Profile.Gold == goldBeforeFault - Profile.PurchasePrice(pack.Id)
+                        && Profile.UnopenedPacks == packsBeforeFault + 1,
+                        "partial File.Replace recovery verifies bytes and applies async purchase without divergence");
+                    var recTx = transaction;
+                    auth.Response(true, recTx);
+                }
+                finally { LocalProfile.CommitFaultHook = null; }
+
+                // Finding #4: production RecoverUI while async collection purchase worker is blocked preserves tx/collection
+                // and delivers exactly one terminal ack (success OR failure) after worker completes.
+                foreach (bool failWorker in new[] { false, true })
+                {
+                    Time.realtimeSinceStartup += 1;
+                    var recStore = StoreManager.Get();
+                    int succBefore = recStore.SuccessAcks, failBefore = recStore.Acks;
+                    var cardBackProduct = NativeShopPurchase.Products.First(p => p.Kind == "CardBack" && !Profile.OwnsCardBack(p.CardBack.Value));
+                    var cbPmt = NativeShopPurchase.PmtId(cardBackProduct);
+                    var preview = new CardBackInfoManager { CardBack = cardBackProduct.CardBack.Value, Active = true };
+                    CardBackInfoManager.Instance = preview;
+                    HeroSkinInfoManager.Instance = null;
+                    foreach (string listenerName in recStore.Listeners.Keys.ToArray())
+                        recStore.Listeners[listenerName] = Delegate.Combine(recStore.Listeners[listenerName], (Action<object, PaymentMethod>)preview.Ack);
+                    Shop.Open = false;
+                    var entered = new System.Threading.ManualResetEventSlim(false);
+                    var release = new System.Threading.ManualResetEventSlim(false);
+                    int goldBeforeRec = Profile.Gold;
+                    int cbPrice = Profile.PurchasePrice(cardBackProduct.Id);
+                    LocalProfile.CommitFaultHook = at =>
+                    {
+                        if (at != "replace") return;
+                        entered.Set();
+                        release.Wait(TimeSpan.FromSeconds(10));
+                        if (failWorker) throw new IOException("simulated late failure");
+                    };
+                    try
+                    {
+                        Buy(recStore, new BuyProductEventArgs(cbPmt, CurrencyType.GOLD, 1, true));
+                        TickPurchase();
+                        check(entered.Wait(TimeSpan.FromSeconds(5)), "blocked collection worker reached replace hook (fail=" + failWorker + ")");
+                        RecoverUI();
+                        check(transaction == null && pendingAckTransaction != null && ReferenceEquals(pendingAckCollection, preview)
+                            && recStore.SuccessAcks == succBefore && recStore.Acks == failBefore,
+                            "RecoverUI deferred ack while worker was blocked (fail=" + failWorker + ")");
+                        if (!failWorker)
+                        {
+                            // Duplicate Buy for the same card back must not detach or fail the pending collection controller.
+                            Buy(recStore, new BuyProductEventArgs(cbPmt, CurrencyType.GOLD, 1, true));
+                            check(preview.Active && preview.Failures == 0 && recStore.Acks == failBefore,
+                                "duplicate Buy during blocked recovery left pending card-back controller untouched");
+                            // Cross-kind HeroSkin Buy must refuse ONLY the competing hero-skin controller, never the pending card back.
+                            var competingSkin = NativeShopPurchase.Products.First(p => p.Kind == "HeroSkin" && !Profile.OwnsHeroSkin(p.HeroSkin));
+                            var heroPreview = new HeroSkinInfoManager { Entity = new EntityDef { CardId = competingSkin.HeroSkin }, Active = true };
+                            HeroSkinInfoManager.Instance = heroPreview;
+                            Buy(recStore, new BuyProductEventArgs(NativeShopPurchase.PmtId(competingSkin), CurrencyType.GOLD, 1, true));
+                            HeroSkinInfoManager.Instance = null;
+                            check(!heroPreview.Active && heroPreview.Failures == 1 && preview.Active && preview.Failures == 0,
+                                "cross-kind Buy during blocked recovery refused competing hero skin without touching pending card back");
+                        }
+                        release.Set();
+                        check(purchaseCommitTask != null && Task.WhenAny(purchaseCommitTask, Task.Delay(10000)).GetAwaiter().GetResult() == purchaseCommitTask,
+                            "blocked collection worker finished (fail=" + failWorker + ")");
+                        PollPendingCommit();
+                        if (!failWorker)
+                        {
+                            check(recStore.SuccessAcks == succBefore + 1 && recStore.Acks == failBefore
+                                && !preview.Active && preview.Visible && preview.Failures == 0
+                                && pendingAckTransaction == null && pendingAckCollection == null
+                                && Profile.Gold == goldBeforeRec - cbPrice && Profile.OwnsCardBack(cardBackProduct.CardBack.Value),
+                                "late success after RecoverUI delivered one success ack and cleared collection controller");
+                        }
+                        else
+                        {
+                            check(recStore.SuccessAcks == succBefore && recStore.Acks == failBefore + 1
+                                && !preview.Active && preview.Visible && preview.Failures == 0
+                                && pendingAckTransaction == null && pendingAckCollection == null
+                                && !Profile.HasCommitInFlight && !Profile.HasCommitDiverged
+                                && Profile.Gold == goldBeforeRec && !Profile.OwnsCardBack(cardBackProduct.CardBack.Value),
+                                "late failure after RecoverUI delivered one failure ack without debit or divergence");
+                        }
+                    }
+                    finally
+                    {
+                        release.Set();
+                        LocalProfile.CommitFaultHook = null;
+                        foreach (string listenerName in recStore.Listeners.Keys.ToArray())
+                            recStore.Listeners[listenerName] = Delegate.Remove(recStore.Listeners[listenerName], (Action<object, PaymentMethod>)preview.Ack);
+                        CardBackInfoManager.Instance = null;
+                        HeroSkinInfoManager.Instance = null;
+                        Shop.Open = true;
+                        pendingAckTransaction = null;
+                        pendingAckCollection = null;
+                    }
+                }
+
+                // Finding #3: production TickPurchaseWait enforces 30s timeout on an incomplete async worker.
+            {
+                Time.realtimeSinceStartup += 1;
+                var timeoutStore = StoreManager.Get();
+                int succBeforeTo = timeoutStore.SuccessAcks, failBeforeTo = timeoutStore.Acks;
+                var timeoutCb = NativeShopPurchase.Products.First(p => p.Kind == "CardBack" && !Profile.OwnsCardBack(p.CardBack.Value));
+                var timeoutPmt = NativeShopPurchase.PmtId(timeoutCb);
+                int goldBeforeTo = Profile.Gold, cbPriceTo = Profile.PurchasePrice(timeoutCb.Id);
+                var entered = new System.Threading.ManualResetEventSlim(false);
+                var release = new System.Threading.ManualResetEventSlim(false);
+                LocalProfile.CommitFaultHook = at =>
+                {
+                    if (at != "replace") return;
+                    entered.Set();
+                    release.Wait(TimeSpan.FromSeconds(10));
+                };
+                try
+                {
+                    Buy(timeoutStore, new BuyProductEventArgs(timeoutPmt, CurrencyType.GOLD, 1, true));
+                    TickPurchaseWait();
+                    check(entered.Wait(TimeSpan.FromSeconds(5)), "timeout test worker reached replace hook");
+                    Time.realtimeSinceStartup += 10f;
+                    TickPurchaseWait();
+                    check(transaction != null && auth != null && timeoutStore.Blocked,
+                        "TickPurchaseWait kept incomplete worker pending before timeout");
+                    Time.realtimeSinceStartup += Timeout + 1f;
+                    TickPurchaseWait();
+                    check(transaction == null && auth == null && !timeoutStore.Blocked
+                        && pendingAckTransaction != null && timeoutStore.SuccessAcks == succBeforeTo && timeoutStore.Acks == failBeforeTo,
+                        "TickPurchaseWait timed out incomplete worker through RecoverUI and kept deferred ack ownership");
+                    release.Set();
+                    check(purchaseCommitTask != null && Task.WhenAny(purchaseCommitTask, Task.Delay(10000)).GetAwaiter().GetResult() == purchaseCommitTask,
+                        "timed-out worker finished after release");
+                    PollPendingCommit();
+                    check(timeoutStore.SuccessAcks == succBeforeTo + 1 && timeoutStore.Acks == failBeforeTo
+                        && pendingAckTransaction == null && Profile.Gold == goldBeforeTo - cbPriceTo
+                        && Profile.OwnsCardBack(timeoutCb.CardBack.Value),
+                        "timed-out worker finalized cleanly with one success ack after completion");
+                }
+                finally
+                {
+                    release.Set();
+                    LocalProfile.CommitFaultHook = null;
+                    pendingAckTransaction = null;
+                    pendingAckCollection = null;
+                }
+            }
+
+            // Finding #5: cold-cache closed-shop async worker failure skips full catalogue rebuild and leaves priceRefresh stale.
+            {
+                Time.realtimeSinceStartup += 1;
+                priceRefresh.Invalidate();
+                Shop.Open = false;
+                var failStore = StoreManager.Get();
+                var failCb = NativeShopPurchase.Products.First(p => p.Kind == "CardBack" && !Profile.OwnsCardBack(p.CardBack.Value));
+                var failPreview = new CardBackInfoManager { CardBack = failCb.CardBack.Value, Active = true };
+                CardBackInfoManager.Instance = failPreview;
+                HeroSkinInfoManager.Instance = null;
+                LocalProfile.CommitFaultHook = at => { if (at == "replace") throw new IOException("cold-cache closed-shop fail"); };
+                try
+                {
+                    Buy(failStore, new BuyProductEventArgs(NativeShopPurchase.PmtId(failCb), CurrencyType.GOLD, 1, true));
+                    TickPurchase();
+                    check(purchaseCommitTask != null && Task.WhenAny(purchaseCommitTask, Task.Delay(10000)).GetAwaiter().GetResult() == purchaseCommitTask,
+                        "cold-cache failing worker finished");
+                    products.ModelLookups = 0;
+                    products.StatusCalls = 0;
+                    TickPurchase();
+                    check(products.ModelLookups == 0 && products.StatusCalls == 0 && RefreshNeeded(),
+                        "cold-cache closed-shop worker failure skipped catalogue rebuild and kept priceRefresh stale");
+                    var failTx = transaction;
+                    auth.Response(false, failTx);
+                }
+                finally
+                {
+                    LocalProfile.CommitFaultHook = null;
+                    CardBackInfoManager.Instance = null;
+                    HeroSkinInfoManager.Instance = null;
+                    Shop.Open = true;
+                }
+            }
+
+            // Worker startup failure after PreparePurchase must abort reservation and keep profile usable.
+            {
+                Time.realtimeSinceStartup += 1;
+                var startStore = StoreManager.Get();
+                int failBeforeStart = startStore.Failures;
+                int goldBeforeStart = Profile.Gold;
+                LocalProfile.BeforeStartPurchaseWorkerHook = () => throw new InvalidOperationException("simulated worker start failure");
+                try
+                {
+                    Click(pack);
+                    TickPurchase();
+                    check(preparedPurchase == null && preparedProfile == null && purchaseCommitTask == null
+                        && !Profile.HasCommitInFlight && !Profile.HasCommitDiverged
+                        && startStore.Failures == failBeforeStart + 1 && Profile.Gold == goldBeforeStart,
+                        "worker startup failure aborted prepared purchase and cleared pending state");
+                    var startFailTx = transaction;
+                    auth.Response(false, startFailTx);
+                }
+                finally { LocalProfile.BeforeStartPurchaseWorkerHook = null; }
+                // Subsequent purchase succeeds cleanly after aborting failed worker start.
+                Time.realtimeSinceStartup += 1;
+                Click(pack);
+                TickPurchase();
+                check(purchaseCommitTask != null && purchaseCommitTask.Wait(10000), "follow-up async purchase worker finished");
+                TickPurchase();
+                check(committed && Profile.Gold == goldBeforeStart - Profile.PurchasePrice(pack.Id),
+                    "follow-up purchase succeeded after worker startup failure");
+                var okTx = transaction;
+                auth.Response(true, okTx);
+            }
+
+            // Premature Acknowledge while async worker is still blocked must defer via RecoverUI and deliver the real outcome once.
+            foreach (bool failWorker in new[] { false, true })
+            {
+                Time.realtimeSinceStartup += 1;
+                var premStore = StoreManager.Get();
+                int succBeforePrem = premStore.SuccessAcks, failBeforePrem = premStore.Acks;
+                var premCb = NativeShopPurchase.Products.First(p => p.Kind == "CardBack" && !Profile.OwnsCardBack(p.CardBack.Value));
+                var premPmt = NativeShopPurchase.PmtId(premCb);
+                var premPreview = new CardBackInfoManager { CardBack = premCb.CardBack.Value, Active = true };
+                CardBackInfoManager.Instance = premPreview;
+                HeroSkinInfoManager.Instance = null;
+                foreach (string listenerName in premStore.Listeners.Keys.ToArray())
+                    premStore.Listeners[listenerName] = Delegate.Combine(premStore.Listeners[listenerName], (Action<object, PaymentMethod>)premPreview.Ack);
+                Shop.Open = false;
+                var entered = new System.Threading.ManualResetEventSlim(false);
+                var release = new System.Threading.ManualResetEventSlim(false);
+                int goldBeforePrem = Profile.Gold, premPrice = Profile.PurchasePrice(premCb.Id);
+                LocalProfile.CommitFaultHook = at =>
+                {
+                    if (at != "replace") return;
+                    entered.Set();
+                    release.Wait(TimeSpan.FromSeconds(10));
+                    if (failWorker) throw new IOException("simulated premature-ack late failure");
+                };
+                try
+                {
+                    Buy(premStore, new BuyProductEventArgs(premPmt, CurrencyType.GOLD, 1, true));
+                    TickPurchase();
+                    check(entered.Wait(TimeSpan.FromSeconds(5)), "premature-ack worker reached replace hook (fail=" + failWorker + ")");
+                    float beforePremAck = Time.realtimeSinceStartup;
+                    auth.Response(false, transaction);
+                    check(transaction == null && auth == null && pendingAckTransaction != null
+                        && ReferenceEquals(pendingAckCollection, premPreview) && premPreview.Active
+                        && purchaseWindowAt >= beforePremAck
+                        && premStore.SuccessAcks == succBeforePrem && premStore.Acks == failBeforePrem,
+                        "premature Acknowledge deferred cleanly and armed cooldown while commit worker was blocked (fail=" + failWorker + ")");
+                    release.Set();
+                    check(purchaseCommitTask != null && Task.WhenAny(purchaseCommitTask, Task.Delay(10000)).GetAwaiter().GetResult() == purchaseCommitTask,
+                        "premature-ack worker finished (fail=" + failWorker + ")");
+                    Time.realtimeSinceStartup += 1;
+                    float beforeDeferredAck = Time.realtimeSinceStartup;
+                    PollPendingCommit();
+                    check(purchaseWindowAt >= beforeDeferredAck,
+                        "deferred completion renewed pack cooldown (fail=" + failWorker + ")");
+                    if (!failWorker)
+                    {
+                        check(premStore.SuccessAcks == succBeforePrem + 1 && premStore.Acks == failBeforePrem
+                            && !premPreview.Active && pendingAckTransaction == null
+                            && Profile.Gold == goldBeforePrem - premPrice && Profile.OwnsCardBack(premCb.CardBack.Value),
+                            "premature failure ack before worker success still delivered one success ack and debited once");
+                    }
+                    else
+                    {
+                        check(premStore.SuccessAcks == succBeforePrem && premStore.Acks == failBeforePrem + 1
+                            && !premPreview.Active && pendingAckTransaction == null && !Profile.HasCommitDiverged
+                            && Profile.Gold == goldBeforePrem && !Profile.OwnsCardBack(premCb.CardBack.Value),
+                            "premature failure ack before worker failure delivered one failure ack without debit");
+                    }
+                }
+                finally
+                {
+                    release.Set();
+                    LocalProfile.CommitFaultHook = null;
+                    foreach (string listenerName in premStore.Listeners.Keys.ToArray())
+                        premStore.Listeners[listenerName] = Delegate.Remove(premStore.Listeners[listenerName], (Action<object, PaymentMethod>)premPreview.Ack);
+                    CardBackInfoManager.Instance = null;
+                    HeroSkinInfoManager.Instance = null;
+                    Shop.Open = true;
+                    pendingAckTransaction = null;
+                    pendingAckCollection = null;
+                }
+            }
+            }
+            finally
+            {
+                asyncPurchaseCommit = false;
+                purchaseCommitTask = null;
+                preparedPurchase = null;
+                preparedProfile = null;
+                pendingAckTransaction = null;
+                pendingAckCollection = null;
+            }
+
+            // Finding #6: cold-cache closed-shop collection purchase refreshes only purchased subset and keeps priceRefresh stale.
+            {
+                priceRefresh.Invalidate();
+                Shop.Open = false;
+                var prevLedger = Profile.LedgerIdentity;
+                var coldCb = NativeShopPurchase.Products.First(p => p.Kind == "CardBack" && !Profile.OwnsCardBack(p.CardBack.Value));
+                var coldReceipt = Profile.Purchase(coldCb.Id, 1, Profile.PurchasePrice(coldCb.Id), "cold-cache-cb");
+                products.ModelLookups = 0;
+                products.StatusCalls = 0;
+                RefreshAfterPurchase(coldReceipt, prevLedger);
+                check(products.ModelLookups >= 1 && products.ModelLookups <= 3 && products.StatusCalls == 0 && RefreshNeeded(),
+                    "cold-cache closed-shop purchase refreshes one product, skips UpdateProductStatus, and stays stale");
+                Shop.Open = true;
+            }
+
+            // Finding #7: fractional float quote drift (100.5 vs 100) is detected and repaired by RefreshProduct.
+            {
+                var packModel = products.GetProductDataModel(NativeShopPurchase.PmtId(pack));
+                int exactQuote = Quote(pack);
+                packModel.Prices[0].Amount = exactQuote + 0.5f;
+                RefreshProduct(pack);
+                check(packModel.Prices[0].Amount == exactQuote, "fractional float quote drift repaired by RefreshProduct");
+            }
+
+            // Async prepare with empty pendingSeen must not clear a card marked seen after PreparePurchase.
+            {
+                var seenProfilePath = fresh("native-async-seen", 10000);
+                using var seenProfile = new LocalProfile(seenProfilePath);
+                seenProfile.BuyPack();
+                var drawn = seenProfile.OpenPack(FairPackRules.Standard);
+                string unseenId = drawn.Cards[0].Id;
+                int unseenPremium = drawn.Cards[0].Premium;
+                check(seenProfile.UnseenCards.Any(c => c.Id == unseenId && c.Premium == unseenPremium), "pack card starts unseen");
+                var prep = seenProfile.PreparePurchase("pack-standard", 1, seenProfile.PurchasePrice("pack-standard"), "async-seen-1");
+                check(prep.FoldedSeen != null && prep.FoldedSeen.Length == 0, "empty pendingSeen snapshot is non-null empty array");
+                check(seenProfile.MarkSeen(unseenId, unseenPremium) && seenProfile.PendingSeenCount == 1, "mark seen while async purchase prepared");
+                var written = seenProfile.ExecutePreparedPurchase(prep);
+                seenProfile.CompletePreparedPurchase(prep, written);
+                check(seenProfile.PendingSeenCount == 1, "async commit with empty FoldedSeen preserves later MarkSeen");
+            }
 
             // A pack tile opens the native page (its stepper buys); the tile itself never orders.
             Time.realtimeSinceStartup += 1; Time.frameCount++;

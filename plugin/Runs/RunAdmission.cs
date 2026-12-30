@@ -76,11 +76,13 @@ public sealed class RunAdmission
         KeyValuePair<string, IEnumerable<string>> Entry(string id, IEnumerable<string> cards) =>
             new KeyValuePair<string, IEnumerable<string>>(id, cards);
 
+        var denylist = new HashSet<string>(definition.Denylist ?? new string[0], StringComparer.Ordinal);
         var pools = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
         foreach (RunBucket bucket in definition.Buckets)
         {
             if (bucket.ClassPool)
-                pools[bucket.Id] = bucket.Cards.Concat((classCards?.Invoke(bucket.Class) ?? new string[0]).Where(Playable))
+                pools[bucket.Id] = bucket.Cards.Concat((classCards?.Invoke(bucket.Class) ?? new string[0]).Where(id => Playable(id) && !denylist.Contains(id)))
+                    .Where(id => !denylist.Contains(id))
                     .Distinct(StringComparer.Ordinal).ToList();
             else if (definition.DistinctLootCards)
             {
@@ -153,18 +155,19 @@ public sealed class RunAdmission
         var problems = new List<string>();
         foreach (RunClassStart start in Definition.Classes)
             if (!Classes.Contains(start.Class)) problems.Add("class " + start.Class + ": start deck is not playable");
-        foreach (var chapter in Definition.Chapters.DefaultIfEmpty())
-        {
-            foreach (var round in chapter?.Rounds ?? Definition.Rounds)
-                foreach (var start in Definition.Classes)
-                    if (!Definition.BossesFor(chapter?.Id, round.Number).Any(b => Bosses.Contains(b.Id) && b.MatchesClass(start.Class)))
-                        problems.Add("round " + round.Number + " (" + start.Class + "): no admitted boss");
-            if (chapter == null) continue;
-            foreach (var tavern in chapter.Taverns)
-                if (!Bosses.Contains(tavern.HostBossId) || tavern.AlternateHostBossId != null && !Bosses.Contains(tavern.AlternateHostBossId)) problems.Add("tavern " + tavern.Id + ": no admitted host");
-            foreach (var loadout in chapter.Loadouts)
-                if (!CanUse(loadout)) problems.Add(chapter.Id + ": unavailable loadout for " + loadout.HeroId);
-        }
+        if (!Definition.SimulatedOpponents)
+            foreach (var chapter in Definition.Chapters.DefaultIfEmpty())
+            {
+                foreach (var round in chapter?.Rounds ?? Definition.Rounds)
+                    foreach (var start in Definition.Classes)
+                        if (!Definition.BossesFor(chapter?.Id, round.Number).Any(b => Bosses.Contains(b.Id) && b.MatchesClass(start.Class)))
+                            problems.Add("round " + round.Number + " (" + start.Class + "): no admitted boss");
+                if (chapter == null) continue;
+                foreach (var tavern in chapter.Taverns)
+                    if (!Bosses.Contains(tavern.HostBossId) || tavern.AlternateHostBossId != null && !Bosses.Contains(tavern.AlternateHostBossId)) problems.Add("tavern " + tavern.Id + ": no admitted host");
+                foreach (var loadout in chapter.Loadouts)
+                    if (!CanUse(loadout)) problems.Add(chapter.Id + ": unavailable loadout for " + loadout.HeroId);
+            }
         var schedules = Definition.Chapters.Select(c => c.Rounds ?? Definition.Rounds).DefaultIfEmpty(Definition.Rounds);
         var kinds = schedules.SelectMany(rounds => rounds).SelectMany(r => r.Rewards).Distinct().ToList();
         if (kinds.Contains(RunRewardKind.Loot))

@@ -467,7 +467,9 @@ namespace SabberStoneCore.CardSets
 			// --------------------------------------------------------
 			cards.Add("KAR_063", new CardDef(new Power
 			{
-				Aura = new AdaptiveEffect(GameTag.ATK, EffectOperator.ADD, p => p.Controller.CurrentSpellPower > 0 ? 2 : 0)
+				Aura = new AdaptiveEffect(GameTag.ATK, EffectOperator.ADD,
+					p => p.Controller.CurrentSpellPower > 0 ? 2 : 0,
+					applyAttackToWeapon: true)
 			}));
 
 		}
@@ -504,7 +506,7 @@ namespace SabberStoneCore.CardSets
 				{
 					TriggerActivation = TriggerActivation.HAND,
 					TriggerSource = TriggerSource.SELF,
-					SingleTask = new SummonTask("KAR_205")
+					SingleTask = new CustomTask((g, c, s, t, stack) => new SummonTask(card: ((IPlayable)s).Card).Process(g, c, s, t, stack))
 				}
 			}));
 

@@ -1,16 +1,21 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.CompilerServices;
 
 // Glue between a pending match record and the pure NpcPets resolver (PROPOSED, docs/design/npc-pets.md).
 // Reads the shop catalog and the NPC world; writes nothing, and never touches a profile, receipt or pet progress.
 internal static class NpcPetSeats
 {
+    private static readonly ConditionalWeakTable<LocalShop, IReadOnlyList<NpcPetFamily>> familyCache =
+        new ConditionalWeakTable<LocalShop, IReadOnlyList<NpcPetFamily>>();
+
     // Admitted pet families only: the shop sells them (catalog row not marked verify). Forms are in growth order.
-    internal static IReadOnlyList<NpcPetFamily> Families(LocalShop shop) => shop.Products
-        .Where(product => product.Kind == "Pet" && product.Pet != null && !product.verify && shop.KnownPet(product.Pet))
+    internal static IReadOnlyList<NpcPetFamily> Families(LocalShop shop) => familyCache.GetValue(shop, BuildFamilies);
+
+    private static IReadOnlyList<NpcPetFamily> BuildFamilies(LocalShop shop) => Array.AsReadOnly(shop.PetProducts
         .Select(product => new NpcPetFamily(product.Pet, shop.PetNativeId(product.Pet), shop.FormsForPet(product.Pet)))
-        .ToArray();
+        .ToArray());
 
     // The pet an NPC opponent shows for a pending record; null for legacy and test opponents (no world id) and for a
     // record without a displayed rating. The home band comes from the world identity, else from the displayed rating.

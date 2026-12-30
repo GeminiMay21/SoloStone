@@ -429,8 +429,10 @@ namespace SoloStone
 #else
         internal static bool IsMacOS => Path.DirectorySeparatorChar == '/' && Directory.Exists("/System/Library/CoreServices");
 #endif
-        public void Verify(string folder) {
-            bool loaderOk = IsMacOS ? Files != null && Files.ContainsKey("libdoorstop.dylib")
+        public void Verify(string folder) => Verify(folder, IsMacOS);
+        public void VerifyWindows(string folder) => Verify(folder, macOS: false);
+        void Verify(string folder, bool macOS) {
+            bool loaderOk = macOS ? Files != null && Files.ContainsKey("libdoorstop.dylib")
                 : Files != null && Files.ContainsKey("winhttp.dll") && Files.ContainsKey("doorstop_config.ini");
             if (Schema!=1 || string.IsNullOrEmpty(DoorstopVersion) || string.IsNullOrEmpty(SourceRevision)
                 || !loaderOk
@@ -573,7 +575,10 @@ namespace SoloStone
         internal const string FileName = "startup-stage.txt";
         internal const string Client = "checking client bindings", Network = "checking network isolation",
             Cards = "loading card data and game features", Save = "opening saves";
-        internal static string Last(string reports, string run) {
+        internal static string Last(string reports, string run) =>
+            TryRead(reports, run) ?? "starting the game and loading the plugin";
+        internal static bool HasRun(string reports, string run) => TryRead(reports, run) != null;
+        static string TryRead(string reports, string run) {
             try {
                 string path = Safety.Child(reports, FileName);
                 if (File.Exists(path) && new FileInfo(path).Length < 256) {
@@ -582,7 +587,7 @@ namespace SoloStone
                         return lines[1];
                 }
             } catch (Exception e) when (e is IOException || e is UnauthorizedAccessException || e is InvalidOperationException) { }
-            return "starting the game and loading the plugin";
+            return null;
         }
     }
 

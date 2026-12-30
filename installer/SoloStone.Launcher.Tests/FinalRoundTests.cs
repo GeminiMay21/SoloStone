@@ -41,7 +41,7 @@ static partial class Program
         string probe=PluginSource("OfflineProbe.cs");
         int quit=probe.IndexOf("Offline probe initialization failed",StringComparison.Ordinal);
         string tail=probe.Substring(quit,300);
-        Check(tail.Contains("InstallerRuntime.ExitCodeFor(error)") && tail.IndexOf("#if SOLOSTONE_INSTALLER",StringComparison.Ordinal)<tail.IndexOf("Application.Quit(42)",StringComparison.Ordinal),"Awake's catch uses it under the symbol, and only there");
+        Check(tail.Contains("InstallerRuntime.ExitCodeFor(error)") && tail.IndexOf("#if SOLOSTONE_INSTALLER",StringComparison.Ordinal)<tail.IndexOf("RequestQuit(42)",StringComparison.Ordinal),"Awake's catch uses it under the symbol, and only there");
 #endif
         // A failed helper copy spends no try, and leaves no reason behind.
         var a=NewFixture(temp); Check(Update(a,"2.0.0").Outcome==UpdateOutcome.Swapped,"swap"); string swapped=a.Code;

@@ -9,8 +9,41 @@ using System.Linq;
 // VAN_ cards (legal in the Classic format only), so no extra filtering is needed here.
 public static class RunClassCards
 {
-    internal static IEnumerable<SabberStoneCore.Model.Card> Eligible(string cardClass) =>
-        Eligible(c => c.Class.ToString() == cardClass);
+    private static readonly object cacheLock = new object();
+    private static readonly Dictionary<string, SabberStoneCore.Model.Card[]> eligibleCache = new Dictionary<string, SabberStoneCore.Model.Card[]>(StringComparer.Ordinal);
+    private static readonly Dictionary<string, string[]> classCardsCache = new Dictionary<string, string[]>(StringComparer.Ordinal);
+    private static int cachedCardsCount = -1;
+    private static object cachedPolicy;
+
+    private static void EnsureCache()
+    {
+        int count = SabberStoneCore.Model.Cards.All.Count();
+#if ENGINE_SOURCE
+        object policy = SabberStoneCore.Model.OfflinePoolPolicy.Load();
+#else
+        object policy = null;
+#endif
+        if (cachedCardsCount == count && ReferenceEquals(cachedPolicy, policy)) return;
+        eligibleCache.Clear();
+        classCardsCache.Clear();
+        cachedCardsCount = count;
+        cachedPolicy = policy;
+    }
+
+    internal static IEnumerable<SabberStoneCore.Model.Card> Eligible(string cardClass)
+    {
+        string key = cardClass ?? "";
+        lock (cacheLock)
+        {
+            EnsureCache();
+            if (!eligibleCache.TryGetValue(key, out var cached))
+            {
+                cached = Eligible(c => c.Class.ToString() == cardClass).ToArray();
+                eligibleCache[key] = cached;
+            }
+            return cached;
+        }
+    }
 
     private static IEnumerable<SabberStoneCore.Model.Card> Eligible(Func<SabberStoneCore.Model.Card, bool> matches) =>
         SabberStoneCore.Model.Cards.All.Where(c =>
@@ -21,9 +54,27 @@ public static class RunClassCards
 #endif
             .OrderBy(c => c.Id, StringComparer.Ordinal);
 
-    public static IEnumerable<string> ClassCards(string cardClass) => Eligible(cardClass)
-            .GroupBy(c => c.Name).Select(g => g.Select(c => c.Id).OrderBy(id => id, StringComparer.Ordinal).First())
-            .OrderBy(id => id, StringComparer.Ordinal).ToList();
+    public static IEnumerable<string> ClassCards(string cardClass)
+    {
+        string key = cardClass ?? "";
+        lock (cacheLock)
+        {
+            EnsureCache();
+            if (!classCardsCache.TryGetValue(key, out var cached))
+            {
+                if (!eligibleCache.TryGetValue(key, out var eligible))
+                {
+                    eligible = Eligible(c => c.Class.ToString() == cardClass).ToArray();
+                    eligibleCache[key] = eligible;
+                }
+                cached = eligible
+                    .GroupBy(c => c.Name).Select(g => g.Select(c => c.Id).OrderBy(id => id, StringComparer.Ordinal).First())
+                    .OrderBy(id => id, StringComparer.Ordinal).ToArray();
+                classCardsCache[key] = cached;
+            }
+            return new List<string>(cached);
+        }
+    }
 
     internal static IEnumerable<SabberStoneCore.Model.Card> EligibleCards(
         Func<SabberStoneCore.Model.Card, bool> matches, Func<SabberStoneCore.Model.Card, bool> available) =>

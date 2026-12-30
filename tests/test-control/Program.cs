@@ -192,6 +192,34 @@ internal sealed partial class NativeTestControl
             try { TestControlProtocol.Parse(Request("shop-scroll", fields)); } catch (FormatException) { rejected = true; }
             Check(rejected, "shop-scroll rejects: " + fields);
         }
+        // NativeChestRewards identity allowlist: lifts only "cash" on the verified ranked.chest.rewards button.
+        var priorChestAllowed = UiRules.ChestRewardsControlAllowed;
+        try
+        {
+            object handle = new object();
+            object live = null;
+            UiRules.ChestRewardsControlAllowed = el => live != null && ReferenceEquals(el.Handle, live);
+
+            var absent = new UiSnapshot { Scene = "TOURNAMENT" };
+            absent.Elements.Add(new UiElement { Id = "ranked.chest.rewards", Type = "UIBButton", Label = "Cash In", Handle = null });
+            UiRules.Finish(absent);
+            Check(absent.Elements.Single().Denied == "denylist:cash",
+                "null handle stays denied when ranked.chest.rewards button is absent");
+
+            live = handle;
+            var verified = new UiSnapshot { Scene = "TOURNAMENT" };
+            verified.Elements.Add(new UiElement { Id = "ranked.chest.rewards", Type = "UIBButton", Label = "Cash In", Handle = handle });
+            verified.Elements.Add(new UiElement { Id = "ranked.chest.rewards", Type = "UIBButton", Label = "Cash In", Handle = null });
+            verified.Elements.Add(new UiElement { Id = "ranked.chest.rewards", Type = "UIBButton", Label = "Cash In", Handle = new object() });
+            verified.Elements.Add(new UiElement { Id = "ranked.chest.rewards", Type = "UIBButton", Label = "Buy with cash", Handle = handle });
+            UiRules.Finish(verified);
+            Check(verified.Elements.Count(e => e.Denied == null) == 1
+                && verified.Elements.Single(e => e.Denied == null).Label == "Cash In"
+                && verified.Elements.Count(e => e.Denied == "denylist:cash") == 2
+                && verified.Elements.Count(e => e.Denied == "denylist:buy") == 1,
+                "ranked.chest.rewards lifts only the word cash on the verified non-null live button");
+        }
+        finally { UiRules.ChestRewardsControlAllowed = priorChestAllowed; }
         Console.WriteLine($"PASS {checks} shop viewport protocol checks");
     }
 }

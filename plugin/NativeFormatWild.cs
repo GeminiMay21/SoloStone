@@ -52,7 +52,7 @@ internal static partial class NativeUIProbe
         if (__0 == FormatType.FT_WILD)
         {
             if (!active || __1 == null) return true;
-            __result = LocalDecks.IsLegalWildCard(__1.GetCardId());
+            __result = NativeUIProjection.NativeCardValidForWild(__1.GetCardId());
             return false;
         }
         return true;

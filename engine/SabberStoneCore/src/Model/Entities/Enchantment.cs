@@ -400,7 +400,7 @@ namespace SabberStoneCore.Model.Entities
             if (!redacted) return;
             _capturedCard = null;
             foreach (var tag in _tags.Keys.Where(t => Actions.RepeatRules.IsInternalTag(t) || Actions.DormantRules.IsPrivateTag(t) || Actions.TemporaryRules.IsPrivateTag(t)
-                || Actions.ShatterRules.IsInternalTag(t) || Actions.HandProgressRules.IsInternalTag(t) || Actions.PlayLockRules.IsPrivateTag(t)
+                || Actions.ShatterRules.IsInternalTag(t) || Actions.HandProgressRules.IsInternalTag(t) || Actions.InfuseRules.IsInternalTag(t) || Actions.SecretRules.IsInternalTag(t) || Actions.PlayLockRules.IsPrivateTag(t)
                 || Actions.HeraldRules.IsInternalTag(t)).ToArray()) _tags.Remove(tag);
         }
 
@@ -445,6 +445,14 @@ namespace SabberStoneCore.Model.Entities
             if (aura != null) Power.Aura?.Activate(this);
         }
 
+        internal void SuspendAuraForWeaponStorage()
+        {
+            // Removing an aura normally retires the attachment; the borrowed weapon retains it.
+            _rebindingController = true;
+            try { OngoingEffect?.Remove(); Game.AuraUpdate(); }
+            finally { _rebindingController = false; }
+        }
+
         internal void SuspendEffects()
         {
             ActivatedTrigger?.Remove();
@@ -459,7 +467,6 @@ namespace SabberStoneCore.Model.Entities
             if (ActivatedTrigger == null) Power?.Trigger?.Activate(this);
             if (OngoingEffect == null) Power?.Aura?.Activate(this);
         }
-
 		public void Remove()
 		{
             if (_rebindingController) return;

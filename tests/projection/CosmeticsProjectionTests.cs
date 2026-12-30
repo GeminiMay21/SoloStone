@@ -119,7 +119,8 @@ internal static partial class NativeHeroesHarness
     private static Exception failure;
     private static NetCache.NetCacheFavoriteHeroes favorites;
     private static void CosmeticSelectionFailed(Exception error, bool saved) { failure = error; }
-    private static void RefreshCosmetics() { favorites = CosmeticFavorites(); }
+    private static void RefreshHeroSkins() { favorites = CosmeticFavorites(); }
+    private static void RefreshCosmetics() => throw new Exception("Hero favorite toggle must call RefreshHeroSkins, not RefreshCosmetics");
 
     internal static (string Id, TAG_PREMIUM Premium)[] SetFavorite(LocalProfile profile, string heroClass,
         string id, bool favorite, TAG_PREMIUM premium = TAG_PREMIUM.NORMAL) =>

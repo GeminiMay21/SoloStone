@@ -51,8 +51,9 @@ public static class AutoDeckPlan
         // Cheap Removal vs Aggro.
         foreach (var c in cards.Where(c => c.Cost <= 3 && (c.Roles & CardRole.Removal) != 0 && !Minion(c)))
             Keep(new MulliganRule(c.CardId, Matchup.Aggro));
-        // One Refill vs Control: the cheapest draw card only (rules cannot express "any one of").
-        var refill = cards.Where(c => c.Cost <= 3 && (c.Roles & CardRole.Refill) != 0 && (c.Auto & AutoRole.Quest) == 0)
+        // One Refill vs Control: exclude cards already kept unconditionally so draw minions don't shadow Crystology/Trusty Companion.
+        var refill = cards.Where(c => c.Cost <= 3 && (c.Roles & CardRole.Refill) != 0 && (c.Auto & AutoRole.Quest) == 0
+                && !kept.Contains(c.CardId + "|Any|Always") && !(c.Cost <= 2 && (c.Roles & CardRole.Development) != 0))
             .OrderBy(c => c.Cost).ThenBy(c => c.CardId, StringComparer.Ordinal).FirstOrDefault();
         if (refill != null) Keep(new MulliganRule(refill.CardId, Matchup.Control | (archetype == DeckArchetype.Control || archetype == DeckArchetype.Combo ? Matchup.Midrange : 0)));
         // A 4-drop minion only for slower decks vs slower opponents, with two early plays already kept. Never above 4.
@@ -67,6 +68,10 @@ public static class AutoDeckPlan
         // Finishers wait for a threat or lethal; LethalSolver always overrides a hold.
         var finishers = cards.Where(c => (c.Roles & CardRole.Finisher) != 0 && (c.Auto & AutoRole.Burn) != 0).Select(c => c.CardId).ToArray();
         if (finishers.Length > 0 && archetype != DeckArchetype.Aggro) holds.Add(new HoldRule(HoldCondition.ThreatOrLethal, 2, finishers));
+        // A combo deck whose burn alone can take half a hero's health wins with it: each copy is worth keeping for the face.
+        var burn = cards.Where(CardRoleClassifier.IsFaceBurn).ToArray();
+        if (archetype == DeckArchetype.Combo && burn.Sum(c => c.Damage * Copies(c)) >= BurnPlanDamage)
+            foreach (var c in burn) holds.Add(new HoldRule(HoldCondition.BurnReserve, BurnReservePerDamage * c.Damage, new[] { c.CardId }));
         // One-shot AoE spells wait for a worthwhile board; weapons/minions also develop.
         var aoe = cards.Where(c => (c.Auto & AutoRole.ImmediateClear) != 0).Select(c => c.CardId).ToArray();
         if (aoe.Length > 0) holds.Add(new HoldRule(HoldCondition.AoeWideBoard, 2, aoe));
@@ -82,10 +87,16 @@ public static class AutoDeckPlan
         if (cards.Any(c => (c.Roles & CardRole.Aura) != 0))
             weights = new EvaluatorWeights(weights.OwnLife, weights.EnemyLife, weights.BoardAttack, weights.BoardHealth, weights.Hand,
                 weights.DivineShield, weights.HeldDragon, weights.WarptoothSetup, 3, weights.BoardSpace, weights.BattlecrySetup, weights.Herald);
-        var derived = new DeckPlan(PlanIdFor(deck.Id), deck.Id, Matchups, mulligan, roles, holds, thresholds, AggressionFor(archetype),
+        var aggression = AggressionFor(archetype);
+        if (archetype == DeckArchetype.Combo && cards.Any(c => c.CardId == "SW_322"))
+            aggression = AggressionFor(DeckArchetype.Tempo);
+        var derived = new DeckPlan(PlanIdFor(deck.Id), deck.Id, Matchups, mulligan, roles, holds, thresholds, aggression,
             new PlanHint[0], new DiscoverPreference[0], new RewindPreference[0], weights);
         return deck.IsClassic ? Overlay(derived, DeckPlans.ClassicOverlay(deck.Id)) : derived;
     }
+
+    private const int BurnPlanDamage = 15;
+    private const double BurnReservePerDamage = 1;
 
     // Hand-written fields win when non-empty; derived fields fill the rest (e.g. Roles for cards the hand plan omits).
     public static DeckPlan Overlay(DeckPlan derived, DeckPlan handWritten)
@@ -152,8 +163,9 @@ public sealed class ClassifiedCard
     public int Cost { get; }
     public AutoRole Auto { get; }
     public CardRole Roles { get; }
-    public ClassifiedCard(string cardId, int cost, AutoRole auto, CardRole roles)
-    { CardId = cardId; Cost = cost; Auto = auto; Roles = roles; }
+    public int Damage { get; } // the largest printed "deal N damage"
+    public ClassifiedCard(string cardId, int cost, AutoRole auto, CardRole roles, int damage = 0)
+    { CardId = cardId; Cost = cost; Auto = auto; Roles = roles; Damage = damage; }
 }
 
 public static class CardRoleClassifier
@@ -161,6 +173,14 @@ public static class CardRoleClassifier
     private static readonly Regex Markup = new Regex(@"<[^>]*>|\[x\]|[$#@]", RegexOptions.Compiled);
     private static readonly Regex Damage = new Regex(@"deal (\d+) damage", RegexOptions.Compiled);
     private static readonly Regex AllTargets = new Regex(@"(to|damage to) all (other |enemy |enemies|minions|characters)|to all enemies|all minions|all enemy minions|destroy all|each enemy|to all enemy", RegexOptions.Compiled);
+
+    // A spell the owner can aim at the enemy hero. The Burn role alone also covers minion-only damage that mentions a hero.
+    public static bool IsFaceBurn(ClassifiedCard c)
+    {
+        var card = Cards.FromId(c.CardId);
+        return (c.Auto & (AutoRole.Burn | AutoRole.Aoe | AutoRole.Secret)) == AutoRole.Burn && card.Type == CardType.SPELL
+            && !Regex.IsMatch(Markup.Replace(card.Text ?? "", "").Replace('\n', ' ').Replace('_', ' '), @"damage to (a|an|the)\b[^.]*\bminion\b", RegexOptions.IgnoreCase);
+    }
 
     // Uses SabberStoneCore Cards.FromId (tags: TAUNT, RUSH, CHARGE, SECRET, spell damage text, draw, AoE targeting).
     public static ClassifiedCard Classify(string cardId)
@@ -175,8 +195,11 @@ public static class CardRoleClassifier
         bool targeted = card.RequiresTarget || card.RequiresTargetIfAvailable || text.Contains("a minion") || text.Contains("an enemy");
         if (aoe) auto |= AutoRole.Aoe;
         // Broad AoE roles include granted triggers and optional development. Only immediate clears justify a hold.
-        if (aoe && spell && !card.IsSecret && !Regex.IsMatch(text,
-            @"\b(deathrattle|after|whenever|when|next)\b|choose one|at the (start|end)")) auto |= AutoRole.ImmediateClear;
+        if (aoe && (spell || card.Type == CardType.HERO) && !card.IsSecret
+            && !Regex.IsMatch(text, @"\b(deathrattle|after|whenever|when|next)\b|choose one|at the (start|end)")
+            && !Regex.IsMatch(text, @"give a friendly minion \+")) auto |= AutoRole.ImmediateClear;
+        if (card.Type == CardType.HERO && Regex.IsMatch(text, @"\bremove all enemy minions\b|\bdestroy all enemy minions\b"))
+            auto |= AutoRole.ImmediateClear;
         if (!aoe && (damage > 0 && targeted || text.Contains("destroy a") || text.Contains("destroy an") || text.Contains("silence")
             || text.Contains("freeze a") || text.Contains("transform a") || text.Contains("return an enemy")))
             auto |= AutoRole.Removal;
@@ -195,7 +218,20 @@ public static class CardRoleClassifier
         if (reach || bomb) auto |= AutoRole.Finisher;
 
         var roles = (CardRole)0;
-        if (minion && card.Cost <= 3) roles |= CardRole.Development;
+        bool selfDeckPull = Regex.IsMatch(text, @"summon (this|it)( minion)? from your deck");
+        bool builderPlaceholder = text.Contains("while building your deck");
+        if (minion && card.Cost <= 3 && !selfDeckPull && !builderPlaceholder) roles |= CardRole.Development;
+        else if (!minion && !selfDeckPull && !builderPlaceholder)
+        {
+            if (card.Type == CardType.WEAPON && card.Cost <= 2) roles |= CardRole.Development;
+            else if (card.Type == CardType.LOCATION && card.Cost <= 2) roles |= CardRole.Development;
+            else if (spell && card.Cost <= 2 && !card.RequiresTarget && (Regex.IsMatch(text, @"\bsummon\b") || text.Contains("sparkbot")))
+                roles |= CardRole.Development;
+            else if (spell && card.Cost <= 3 && Regex.IsMatch(text, @"gain .*mana crystal") && !text.Contains("this turn only"))
+                roles |= CardRole.Development;
+            else if (spell && card.Cost <= 2 && (text.Contains("hero power deals") || Regex.IsMatch(text, @"\bimbue\b")))
+                roles |= CardRole.Development;
+        }
         if ((auto & (AutoRole.Removal | AutoRole.Aoe)) != 0) roles |= CardRole.Removal;
         if (minion && (card.Rush || card.Charge)) roles |= CardRole.Rush;
         if ((auto & AutoRole.Draw) != 0) roles |= CardRole.Refill;
@@ -205,7 +241,7 @@ public static class CardRoleClassifier
         if (text.Contains("discover") || Regex.IsMatch(text, @"add .* to your hand|get a copy|get (a|two|three) ")) roles |= CardRole.Generator;
         if (minion && card.IsRace(Race.DRAGON)) roles |= CardRole.Dragon;
         if (Regex.IsMatch(text, @"\bherald\b")) roles |= CardRole.Herald;
-        return new ClassifiedCard(card.Id, card.Cost, auto, roles);
+        return new ClassifiedCard(card.Id, card.Cost, auto, roles, damage);
     }
 
     public static IReadOnlyList<ClassifiedCard> ClassifyDeck(NpcDeckEntry deck) =>

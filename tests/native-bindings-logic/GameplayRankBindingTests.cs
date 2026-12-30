@@ -190,6 +190,19 @@ internal sealed class LocalProfile
 {
     internal const string ClassicFormat = "Classic", WildFormat = "Wild", StandardFormat = "Standard";
     internal LocalMatchRecord Pending;
+    internal string PendingMatchId => Pending?.Id;
+    internal string PendingMatchMode => Pending?.Mode;
+    private string ledgerKey;
+    private object ledgerToken;
+    internal object LedgerIdentity
+    {
+        get
+        {
+            string key = $"{Pending?.Id}|{Pending?.Mode}|{Pending?.NpcRating}|{Pending?.GrindTier}|{LegendNumber}|{Ladder?.StarIndex}|{Ladder?.Rating}|{Ladder?.LegendReached}|{History.Count}|{LadderArrivedByWin}|{NativeUIProbe.ShowOpponent}";
+            if (key != ledgerKey) { ledgerKey = key; ledgerToken = new object(); }
+            return ledgerToken;
+        }
+    }
     internal int? LegendNumber;
     internal int? CurrentLegendNumber(string format) => format == StandardFormat ? LegendNumber : null;
     internal LadderPosition Ladder;

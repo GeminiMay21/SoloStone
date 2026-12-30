@@ -122,6 +122,12 @@ namespace SabberStoneCore.Config
 		public FormatType FormatType { get; set; } = FormatType.FT_STANDARD;
         // An Arena match uses drafted lists. Classic format and class restrictions still apply.
         public bool DraftedDecks { get; set; }
+        // Explicit opt-in for constructed matches that enforce hero-class, Tourist, and Rune deck legality at Bind time.
+        [field: NonSerialized]
+        public bool EnforceConstructedClasses { get; set; }
+        // Per-seat opt-out when a debug scenario overrides Player 2's hero class independently of its deck.
+        [field: NonSerialized]
+        public bool AllowUnrestrictedPlayer2Deck { get; set; }
 
 
 		/// <summary>
@@ -238,7 +244,8 @@ namespace SabberStoneCore.Config
 			Player1Loadout?.Count > 0 || Player2Loadout?.Count > 0 ||
 			Player1StartingBoard?.Count > 0 || Player2StartingBoard?.Count > 0 ||
 			Player1StartingHand?.Count > 0 || Player2StartingHand?.Count > 0 ||
-			Player1StartingWeapon != null || Player2StartingWeapon != null;
+			Player1StartingWeapon != null || Player2StartingWeapon != null ||
+			Player1ScriptDataNum1?.Count > 0 || Player2ScriptDataNum1?.Count > 0;
 
         [field: NonSerialized]
         public Action<Game> PreOpeningSetup { get; set; }
@@ -283,6 +290,19 @@ namespace SabberStoneCore.Config
 		/// <summary>Player 2's loadout; see <see cref="Player1Loadout"/>.</summary>
 		[field: NonSerialized]
 		public IReadOnlyList<string> Player2Loadout { get; set; }
+
+		/// <summary>Optional floor applied before StartGame allocates loadout/run-setup entities (used by lab sandbox-stage).</summary>
+		[field: NonSerialized]
+		public int RunSetupEntityIdFloor { get; set; }
+
+		/// <summary>Per-match TAG_SCRIPT_DATA_NUM_1 values stamped on matching cards created for Player 1 (e.g. Duels
+		/// "(Improves during run)" Signature Treasures). Carried through Game clones.</summary>
+		[field: NonSerialized]
+		public IReadOnlyDictionary<string, int> Player1ScriptDataNum1 { get; set; }
+
+		/// <summary>Player 2's per-match TAG_SCRIPT_DATA_NUM_1 values; see <see cref="Player1ScriptDataNum1"/>.</summary>
+		[field: NonSerialized]
+		public IReadOnlyDictionary<string, int> Player2ScriptDataNum1 { get; set; }
 
 		/// <summary>Minions Player 1 has in play when the game starts (a run boss's starting board, e.g. Brimstone Warden's
 		/// Stone Golems); they are on the board from the first turn, before the mulligans.</summary>

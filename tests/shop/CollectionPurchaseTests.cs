@@ -235,6 +235,7 @@ partial class NativeBundleHarness
         CardBackInfoManager.Instance = null; HeroSkinInfoManager.Instance = null;
         foreach (string name in store.Listeners.Keys.ToArray()) store.Listeners[name] = null;
         store.Listeners["OnFailedPurchaseAck"] = (Action<object, PaymentMethod>)((_, _) => store.Acks++);
+        store.Listeners["OnSuccessfulPurchaseAck"] = (Action<object, PaymentMethod>)((_, _) => store.SuccessAcks++);
         RecoverUI(); Shop.Open = true;
     }
 }

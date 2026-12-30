@@ -83,7 +83,7 @@ internal static class NativeUiTree
             if (NativeShop.HomeStoreReady) Name(box.m_StoreButton, "home.store");
             Name(NativeHelpUI.HomeButton, NativeHelpText.HomeId);
             Name(NativeHelpUI.StatsButton, NativeStatsScreen.HomeId);
-            Name(NativeHelpUI.CreditsButton, NativeCreditsText.HomeId);
+            Name(NativeHelpUI.ReportButton, NativeReportText.HomeButtonId);
             Name(NativeAchievements.HomeButton, NativeAchievements.HomeId);
             // Hidden controls have no test-control identity, including diagnostic rows.
             pressDisabled = PressDisabledButtons?.GetValue(box) as HashSet<PegUIElement>;
@@ -94,6 +94,7 @@ internal static class NativeUiTree
             Name(tray.m_backButton, "picker.back"); Name(tray.m_collectionButton, "picker.collection");
             Name(NativeRematchUI.Button, NativeRematchUI.Id);
             Name(NativeDeckPickerGuide.Button, NativeDeckPickerGuide.Id);
+            Name(NativeChestRewards.Button, NativeChestRewards.Id);
             if (tray is DeckPickerTrayDisplay pages)
             {
                 Name(PickerLeft?.GetValue(pages) as PegUIElement, "picker.prev"); Name(PickerRight?.GetValue(pages) as PegUIElement, "picker.next");
@@ -159,13 +160,13 @@ internal static class NativeUiTree
                 node.Add("text", alert.GetInfo()?.m_text);
                 // Post-match popups carry semantic ids (rewards.continue, results.detailed); others stay dialog.<button>.
                 string popupId = alert.GetInfo()?.m_id;
-                Name(alert.m_okayButton, popupId == "LOCAL_FEAT_REWARD" ? "feats.reward.dismiss" : NativeHelpText.DialogButtonId(popupId, "okay") ?? NativeWelcomeText.DialogButtonId(popupId, "okay")
+                Name(alert.m_okayButton, popupId == "LOCAL_FEAT_REWARD" ? "feats.reward.dismiss" : NativeHelpText.DialogButtonId(popupId, "okay") ?? NativeReportText.DialogButtonId(popupId, "okay") ?? NativeWelcomeText.DialogButtonId(popupId, "okay")
                     ?? NativeShopOpenText.DialogButtonId(popupId, "okay")
                     ?? GameLanguage.DialogButtonId(popupId, "okay") ?? LocalRewardPresentation.DialogButtonId(popupId, "okay"));
-                Name(alert.m_confirmButton, NativeHelpText.DialogButtonId(popupId, "confirm") ?? NativeCreditsText.DialogButtonId(popupId, "confirm") ?? NativeStarterText.DialogButtonId(popupId, "confirm")
+                Name(alert.m_confirmButton, NativeHelpText.DialogButtonId(popupId, "confirm") ?? NativeReportText.DialogButtonId(popupId, "confirm") ?? NativeCreditsText.DialogButtonId(popupId, "confirm") ?? NativeStarterText.DialogButtonId(popupId, "confirm")
                     ?? NativeSaveDeleteText.DialogButtonId(popupId, "confirm") ?? NativeDeckGuideText.DialogButtonId(popupId, "confirm") ?? GameLanguage.DialogButtonId(popupId, "confirm")
                     ?? LocalRewardPresentation.DialogButtonId(popupId, "confirm"));
-                Name(alert.m_cancelButton, NativeHelpText.DialogButtonId(popupId, "cancel") ?? NativeCreditsText.DialogButtonId(popupId, "cancel") ?? NativeStarterText.DialogButtonId(popupId, "cancel")
+                Name(alert.m_cancelButton, NativeHelpText.DialogButtonId(popupId, "cancel") ?? NativeReportText.DialogButtonId(popupId, "cancel") ?? NativeCreditsText.DialogButtonId(popupId, "cancel") ?? NativeStarterText.DialogButtonId(popupId, "cancel")
                     ?? NativeSaveDeleteText.DialogButtonId(popupId, "cancel") ?? NativeDeckGuideText.DialogButtonId(popupId, "cancel") ?? GameLanguage.DialogButtonId(popupId, "cancel")
                     ?? LocalRewardPresentation.DialogButtonId(popupId, "cancel"));
                 // The save-delete body carries the player's save name: the denylist reads its header only.
@@ -185,6 +186,8 @@ internal static class NativeUiTree
         var adventureDetails = new Dictionary<PegUIElement, NativeAdventureTestUi.Detail>();
         try { NativeAdventureTestUi.Name(snapshot, Name, shopControls, shopProxies, adventureDetails); }
         catch (Exception error) { snapshot.Elements.Add(new UiElement { Id = "diag:adventureNameFault", Type = "NativeAdventureTestUi", Path = "", Diag = "Name " + error.GetType().Name + ": " + error.Message + " @ " + (error.StackTrace ?? "").Split('\n').FirstOrDefault()?.Trim() }); }
+        try { NativeDuelsTestUi.Name(Name, shopControls, shopProxies); }
+        catch (Exception error) { snapshot.Elements.Add(new UiElement { Id = "diag:duelsNameFault", Type = "NativeDuelsTestUi", Path = "", Diag = "Name " + error.GetType().Name + ": " + error.Message + " @ " + (error.StackTrace ?? "").Split('\n').FirstOrDefault()?.Trim() }); }
         if (NativeShop.Active)
         {
             var shop = Shop.Get();
@@ -326,7 +329,6 @@ internal static class NativeUiTree
                 }
                 if (NativeProfileSelector.IsSelected(element)) item.Selected = true;
                 if (NativeProfileSelector.OwnsInput(element)) item.Selectable = true;
-                if (item.Id == "report.include-save") { item.Selectable = true; item.Selected = NativeReportUI.IncludeSave; }
                 if (NativeOptionsPanels.CheckState(item.Id, out bool optionChecked)) { item.Selectable = true; item.Selected = optionChecked; }
                 if (contexts.TryGetValue(element, out string owner)) item.Context = owner;
                 if (element is CollectionDeckBoxVisual deckBox)
@@ -498,12 +500,10 @@ internal static class NativeUiTree
         var overlay = OverlayUI.Get();
         if (overlay != null && overlay.HasObject(gameObject)) return overlay.m_UICamera;
         int layer = gameObject.layer;
-        if (!cameras.TryGetValue(layer, out Camera camera))
-        {
-            camera = CameraUtils.FindFirstByLayerMask(1 << layer);
-            if (camera == null) camera = Camera.main;
-            cameras[layer] = camera;
-        }
+        if (cameras != null && cameras.TryGetValue(layer, out Camera cached)) return cached;
+        Camera camera = CameraUtils.FindFirstByLayerMask(1 << layer);
+        if (camera == null) camera = Camera.main;
+        if (cameras != null) cameras[layer] = camera;
         return camera;
     }
 
@@ -511,7 +511,7 @@ internal static class NativeUiTree
     // layout the first camera the UI layer mask finds is not the one that renders the phone canvas, so controls measured through it land outside
     // the physical screen (live 2026-12-13, lane 0 Phone: the picker's Play collider read 3012..3534 px of a 2560 px screen this way).
     internal static Camera CameraOf(GameObject gameObject) =>
-        gameObject == null ? null : ProjectionCamera(gameObject, new Dictionary<int, Camera>());
+        gameObject == null ? null : ProjectionCamera(gameObject, null);
 
     internal static Camera PhoneOrLayerCameraOf(GameObject gameObject) => UniversalInputManager.UsePhoneUI
         ? CameraOf(gameObject) : CameraUtils.FindFirstByLayerMask(1 << gameObject.layer);

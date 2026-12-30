@@ -129,8 +129,8 @@ internal static class NativeRewardUI
             return;
         }
         if (!PresentContext) return;
-        LocalMatchRecord pending = NativeUIProbe.RewardProfile?.PendingRewardPresentation;
-        if (phase != LocalRewardPhase.Idle && LocalRewardSafety.ResetToIdle(phase, NativeUIProbe.RewardContextReady, pending != null, BlocksHome))
+        bool hasPending = NativeUIProbe.RewardProfile?.HasPendingRewardPresentation == true;
+        if (phase != LocalRewardPhase.Idle && LocalRewardSafety.ResetToIdle(phase, NativeUIProbe.RewardContextReady, hasPending, BlocksHome))
         {
             log?.LogInfo("NATIVE_REWARD_IDLE_RESET phase=" + phase + ";match=" + matchId);
             ResetFlow();
@@ -155,9 +155,12 @@ internal static class NativeRewardUI
         if (phase == LocalRewardPhase.NativeFallback && !fallbackPopup) { ShowFallbackPopup(); return; }
         if (phase == LocalRewardPhase.SaveError && !savePopup && ackRetryReason.Length != 0)
         { ShowAckRetry(matchId, ackRetryReason); return; }
-        if (pending == null) return;
+        if (!hasPending) return;
         if (phase == LocalRewardPhase.Idle && NativeResultsUI.BoxesReady && !fallbackPopup && !savePopup)
-            BeginRewards(pending);
+        {
+            LocalMatchRecord pending = NativeUIProbe.RewardProfile?.PendingRewardPresentation;
+            if (pending != null) BeginRewards(pending);
+        }
     }
 
     // HarmonyX runs every prefix: a key an earlier one took is not handled again.
@@ -167,11 +170,13 @@ internal static class NativeRewardUI
         if (NativeAchievementToast.Active || NativeResultsUI.BlocksEscape) { __result = true; return false; }
         // In the picker Escape normally opens the game menu. Give an open season reveal
         // the same priority as match rewards, and let its own Done/Next handle the click.
-        if (NativeCashInRank.ShowingSeasonBoxes)
+        if (NativeCashInRank.ShowingSeasonBoxes || NativeDuelsMode.ShowingDuelsChest)
         {
             var boxes = RewardBoxesDisplay.Get();
-            if ((bool)AccessTools.Field(typeof(RewardBoxesDisplay), "m_doneButtonFinishedShown").GetValue(boxes)
-                && boxes.m_DoneButton.m_button.activeSelf) boxes.m_DoneButton.TriggerRelease();
+            if (boxes != null && boxes.m_DoneButton != null && boxes.m_DoneButton.m_button != null
+                && (bool)AccessTools.Field(typeof(RewardBoxesDisplay), "m_doneButtonFinishedShown").GetValue(boxes)
+                && boxes.m_DoneButton.m_button.activeSelf)
+                boxes.m_DoneButton.TriggerRelease();
             __result = true;
             return false;
         }
@@ -1215,7 +1220,7 @@ internal static class NativeRewardUI
     {
         // Escape invokes navigation directly, bypassing Done's fade and completion callback.
         // On the last page use the same idempotent fade for both dismissal paths.
-        if (RewardBoxesDisplay.Get() == __instance && NativeCashInRank.ShowingSeasonBoxes)
+        if (RewardBoxesDisplay.Get() == __instance && (NativeCashInRank.ShowingSeasonBoxes || NativeDuelsMode.ShowingDuelsChest))
         {
             Required(typeof(RewardBoxesDisplay), "FadeFullscreenEffectsOut").Invoke(__instance, null);
             return true;

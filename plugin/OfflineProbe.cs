@@ -27,6 +27,7 @@ public sealed class OfflineProbe : BaseUnityPlugin
 #endif
     private static BepInEx.Logging.ManualLogSource diagnosticLog;
     internal static ConfigEntry<bool> IdleThinkEmotes;
+    internal static Option SpectatorOpenJoin => ClientEnum.Named<Option>(nameof(Option.SPECTATOR_OPEN_JOIN));
 #if SOLOSTONE_RELEASE
     // No ForceBoardId in a public build (I2c): nothing is bound in the player's config and the board is always the player's own.
     internal sealed class NoBoardOverride { internal int Value => 0; }
@@ -53,30 +54,39 @@ public sealed class OfflineProbe : BaseUnityPlugin
     private float nextStatus, nextScreenshotPoll;
     private double previousUpdateEnd;
     private OfflineLaunchContext launchContext;
+    private bool probeActive = true;
+
+    private static readonly DeferredQuitGate quitGate = new DeferredQuitGate();
+    internal static void RequestQuit(int exitCode, Action<string> onFailure = null) =>
+        quitGate.Request(exitCode, Time.realtimeSinceStartup, 30.0, onFailure, Application.Quit);
 
     private void Awake()
     {
-        StartupTiming.Begin(message => Logger.LogInfo(message), Time.realtimeSinceStartup);
-        try { InitializeProbe(); StartupTiming.End(); }
+        try
+        {
+            StartupTiming.Begin(message => Logger.LogInfo(message), Time.realtimeSinceStartup);
+            InitializeProbe();
+            StartupTiming.End();
+        }
         catch (Exception error) { Fatal(error); }
     }
 
     private void Fatal(Exception error)
     {
-        enabled = false;
+        probeActive = false;
 #if SOLOSTONE_INSTALLER
         if (error is InstallerRefusal refusal)
         {
             Logger.LogFatal("Installer launch refused: " + refusal.Message);
-            Application.Quit(refusal.ExitCode);
+            RequestQuit(refusal.ExitCode);
             return;
         }
 #endif
         Logger.LogFatal("Offline probe initialization failed: " + error);
 #if SOLOSTONE_INSTALLER
-        Application.Quit(InstallerRuntime.ExitCodeFor(error));
+        RequestQuit(InstallerRuntime.ExitCodeFor(error));
 #else
-        Application.Quit(42);
+        RequestQuit(42);
 #endif
     }
 
@@ -172,8 +182,8 @@ public sealed class OfflineProbe : BaseUnityPlugin
         StartupTiming.Mark("client-bindings");
         if (bindingFailure != null)
         {
-            enabled = false;
-            Application.Quit(ClientChecks.ExitBlocked);
+            probeActive = false;
+            RequestQuit(ClientChecks.ExitBlocked);
             return;
         }
 #endif
@@ -207,32 +217,77 @@ public sealed class OfflineProbe : BaseUnityPlugin
             prefix: new HarmonyMethod(typeof(OfflineProbe), nameof(TraceExit)));
         harmony.Patch(AccessTools.Method(typeof(Hearthstone.HearthstoneApplication), "Exit", Type.EmptyTypes),
             prefix: new HarmonyMethod(typeof(OfflineProbe), nameof(TraceExit)));
-        Application.wantsToQuit += () => { TraceExit(); try { ClientBridge.ConfirmStartupOnQuit(); } catch (Exception) { } return true; };
+        Application.wantsToQuit += () => {
+            TraceExit();
+            bool allow = quitGate.EvaluateWantsToQuit(
+                Time.realtimeSinceStartup,
+                30.0,
+                () => LocalProfile.WaitForAllPendingCommits(),
+                () => NativeCollectionStatus.FlushPendingSeen(true, true),
+                () => LocalProfileBackups.WaitForBackground(),
+                message => Logger.LogWarning(message));
+            if (!allow) return false;
+            try { ClientBridge.ConfirmStartupOnQuit(); } catch (Exception) { }
+            return true;
+        };
         StartupTiming.Mark("login-guard-patches");
         Network.SetShouldBeConnectedToAurora(false);
 #if SOLOSTONE_INSTALLER
         ReportStage(launch, SoloStone.StartupStage.Network);
 #endif
-        foreach (string address in new[] { "1.1.1.1", "192.168.1.1" })
+        string[] canaryAddresses = { "1.1.1.1", "192.168.1.1" };
+        var canarySockets = new TcpClient[canaryAddresses.Length];
+        var canaryAttempts = new IAsyncResult[canaryAddresses.Length];
+        var canaryResults = new SocketError[canaryAddresses.Length];
+        var canaryConnected = new bool[canaryAddresses.Length];
+        try
         {
-            SocketError result = SocketError.TimedOut;
-            bool connected = false;
-            try {
-                using (var socket = new TcpClient()) {
-                    try {
-                        var attempt = socket.BeginConnect(address, 443, null, null);
-                        if (attempt.AsyncWaitHandle.WaitOne(1500)) {
-                            socket.EndConnect(attempt);
-                            result = SocketError.Success;
-                        }
-                    } catch (SocketException e) { result = e.SocketErrorCode; }
-                    connected = socket.Connected || result == SocketError.Success;
+            for (int i = 0; i < canaryAddresses.Length; i++)
+            {
+                canaryResults[i] = SocketError.TimedOut;
+                try
+                {
+                    canarySockets[i] = new TcpClient();
+                    canaryAttempts[i] = canarySockets[i].BeginConnect(canaryAddresses[i], 443, null, null);
                 }
-            } catch (SocketException) {
-                Logger.LogFatal("NETWORK CANARY could not create a test socket.");
-                Application.Quit(41);
-                return;
+                catch (SocketException e)
+                {
+                    if (canarySockets[i] == null)
+                    {
+                        Logger.LogFatal("NETWORK CANARY could not create a test socket.");
+                        Application.Quit(41);
+                        return;
+                    }
+                    canaryResults[i] = e.SocketErrorCode;
+                }
             }
+            var canaryWatch = System.Diagnostics.Stopwatch.StartNew();
+            for (int i = 0; i < canaryAddresses.Length; i++)
+            {
+                var attempt = canaryAttempts[i];
+                if (attempt == null) continue;
+                int remainingMs = (int)Math.Max(0L, Math.Min(1500L, 1500L - canaryWatch.ElapsedMilliseconds));
+                try
+                {
+                    if (attempt.AsyncWaitHandle.WaitOne(remainingMs))
+                    {
+                        canarySockets[i].EndConnect(attempt);
+                        canaryResults[i] = SocketError.Success;
+                    }
+                }
+                catch (SocketException e) { canaryResults[i] = e.SocketErrorCode; }
+                canaryConnected[i] = canarySockets[i].Connected || canaryResults[i] == SocketError.Success;
+            }
+        }
+        finally
+        {
+            for (int i = 0; i < canarySockets.Length; i++)
+                try { canarySockets[i]?.Close(); } catch { }
+        }
+        for (int i = 0; i < canaryAddresses.Length; i++)
+        {
+            SocketError result = canaryResults[i];
+            bool connected = canaryConnected[i];
             // Wine's isolated network has no route. The Windows preview requires an explicit denial.
             bool unexpected = wine && result != SocketError.NetworkUnreachable;
 #if SOLOSTONE_INSTALLER
@@ -240,7 +295,7 @@ public sealed class OfflineProbe : BaseUnityPlugin
 #endif
             if (connected || unexpected)
             {
-                Logger.LogFatal("NETWORK CANARY " + (connected ? "CONNECTED " : "UNEXPECTED RESULT (" + result + ") ") + address);
+                Logger.LogFatal("NETWORK CANARY " + (connected ? "CONNECTED " : "UNEXPECTED RESULT (" + result + ") ") + canaryAddresses[i]);
                 Application.Quit(41);
                 return;
             }
@@ -260,8 +315,8 @@ public sealed class OfflineProbe : BaseUnityPlugin
         // Register before native parsing so the account-only checkbox reloads as a local bool.
         if (AccessTools.Field(typeof(LocalOptions), "m_path").GetValue(LocalOptions.Get()) != null)
             throw new InvalidOperationException("Native options initialized before local settings registration");
-        OptionDataTables.s_typeMap[Option.SPECTATOR_OPEN_JOIN] = typeof(bool);
-        Options.Get().GetClientOptions()[Option.SPECTATOR_OPEN_JOIN] = "spectatoropenjoin";
+        OptionDataTables.s_typeMap[SpectatorOpenJoin] = typeof(bool);
+        Options.Get().GetClientOptions()[SpectatorOpenJoin] = "spectatoropenjoin";
         harmony.Patch(AccessTools.Method(typeof(LocalOptions), "LoadAllLines",
                 new[] { typeof(string[]), typeof(bool).MakeByRefType() })
             ?? throw new MissingMethodException(nameof(LocalOptions), "LoadAllLines"),
@@ -321,6 +376,7 @@ public sealed class OfflineProbe : BaseUnityPlugin
 #if !STANDARD_PROOF
         LocalProfileBackups.Log = message => diagnosticLog.LogWarning(message);
         LocalProfileBackups.BackgroundMatchBackups = true;
+        LocalProfileBackups.BackgroundAutomatic = true;
 #endif
         GoldenPilot.ConfigureLethalHost(launch.Deck);
         Logger.LogInfo("NPC_LETHAL_MODE host=" + (launch.Deck ? "deck" : "windows")
@@ -337,7 +393,7 @@ public sealed class OfflineProbe : BaseUnityPlugin
         StartupTiming.Mark("hub-theme");
         DeckExperience.Initialize(harmony, Logger, Config, launch);
         StartupTiming.Mark("deck-experience");
-        NativePowerSource.Initialize(harmony, Logger, launch.Deck, TouchUiMode.IsActive(NativeTouchUiOption.Running));
+        NativePowerSource.Initialize(harmony, Logger, HandheldPolicy.IsSteamDeck(launch.Deck), TouchUiMode.IsActive(NativeTouchUiOption.Running));
         NativeStarterDecks.Initialize(Logger);
         NativeCashInRank.Initialize(harmony, Logger);
         NativeTurnTimerOption.Initialize(harmony, Logger, Config);
@@ -400,8 +456,8 @@ public sealed class OfflineProbe : BaseUnityPlugin
             if (step == ClientChecks.Step.Waiting) return;
             if (step != ClientChecks.Step.Passed)
             {
-                enabled = false;
-                Application.Quit(step == ClientChecks.Step.Stuck ? ClientChecks.ExitStuck : ClientChecks.ExitBlocked);
+                probeActive = false;
+                RequestQuit(step == ClientChecks.Step.Stuck ? ClientChecks.ExitStuck : ClientChecks.ExitBlocked);
                 return;
             }
 #if SOLOSTONE_RELEASE
@@ -411,8 +467,8 @@ public sealed class OfflineProbe : BaseUnityPlugin
                 Logger.LogError("NATIVE_UI_BLOCKED " + error);
                 try { ClientChecks.Refuse("native card audit", error.Message); }
                 catch (Exception reportError) { Logger.LogError("CLIENT_CHECK refusal report failed: " + reportError); }
-                enabled = false;
-                Application.Quit(ClientChecks.ExitBlocked);
+                probeActive = false;
+                RequestQuit(ClientChecks.ExitBlocked);
                 return;
             }
 #endif
@@ -489,8 +545,11 @@ public sealed class OfflineProbe : BaseUnityPlugin
     private void Update()
     {
 #if !STANDARD_PROOF
-        TickSaveHold();
-        if (!enabled || initializeGameplay != null) return;
+        if (probeActive) TickSaveHold();
+        quitGate.Tick(Time.realtimeSinceStartup, () => LocalProfile.HasAnyPendingCommit || LocalProfileBackups.HasBackgroundWork, Application.Quit);
+        if (!probeActive || initializeGameplay != null) return;
+#else
+        quitGate.Tick(Time.realtimeSinceStartup, () => LocalProfile.HasAnyPendingCommit || LocalProfileBackups.HasBackgroundWork, Application.Quit);
 #endif
         NativeReportUI.Update();
         if (startupMilestones) TraceStartupMilestones();

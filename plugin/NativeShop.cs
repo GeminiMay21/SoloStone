@@ -62,7 +62,7 @@ internal sealed class NativeShopPurchase
     internal const long ProductId = 1900000001;
     // Standard already occupies Classic booster 1's slot. Its unused booster 713 slot is reserved for the Classic offer.
     internal const long ClassicPackProductId = 1900000713;
-    internal const int MaxDeckNativeId = 141; // Equals LocalShop.MaxDeckNativeId (ShopTests pin it); test control links this file alone.
+    internal const int MaxDeckNativeId = 186; // Equals LocalShop.MaxDeckNativeId (ShopTests pin it); test control links this file alone.
     // Reserved local PMT ranges; PmtId refuses anything else, and test control allows exactly these product ids.
     internal static bool IsLocalPmtId(long id) =>
         id > 1900000000L && id < 1901000000L // packs: Standard 1900000001, expansions 1900000000 + booster id
@@ -601,7 +601,7 @@ internal static class NativeShop
     private static ManualLogSource log;
     private static ConfigEntry<bool> option;
     private static ConfigEntry<string> tabIcons, tileArt, cradleMode, deckRowStyle, deckHeaders, recipeTilePrice;
-    private static bool installed, failed, building, ready, opening, successSent, resultShown, committed, seeded;
+    private static bool installed, failed, building, ready, opening, successSent, resultShown, committed, seeded, purchaseRefreshed;
     private static float began, openBegan, purchaseBegan, purchaseWindowAt = float.NegativeInfinity;
     private static long sequence;
     private static string purchaseFailure;
@@ -609,6 +609,8 @@ internal static class NativeShop
     private static PurchaseAuthWindow auth;
     private static Transaction transaction;
     private static object collectionPurchase;
+    private static Transaction pendingAckTransaction;
+    private static object pendingAckCollection;
     private static Box openingBox;
     private static Box.State previousBoxState;
     private static AlertPopup.PopupInfo localConfirmation;
@@ -622,6 +624,11 @@ internal static class NativeShop
     private static readonly NativeShopKitRelease kitRelease = new NativeShopKitRelease();
     private static ProductDataModel kitProduct;
     private static string purchaseKit;
+    private static bool asyncPurchaseCommit;
+    private static System.Threading.Tasks.Task<LocalProfile.CommitWriteResult> purchaseCommitTask;
+    private static LocalProfile.PreparedPurchase preparedPurchase;
+    private static LocalProfile preparedProfile;
+    private static object purchasePreviousLedger;
     private static string themeNoticeAfterPurchase;
     private static LocalPurchaseReceipt purchaseReceipt;
     private static readonly NativeShopPurchase purchases = new NativeShopPurchase();
@@ -648,7 +655,7 @@ internal static class NativeShop
 #endif
     internal static string ControllerContext => NativeShopPurchase.CatalogueVersion + ":" + transaction?.ID + ":" + resultShown + ":" + committed
         + ":" + (localConfirmation?.m_id ?? "") + ":" + (kitQuestion?.m_id ?? "") + ":" + opening;
-    internal static bool PresentationBusy => opening || confirmation != null || auth != null || transaction != null || kitQuestion != null;
+    internal static bool PresentationBusy => opening || confirmation != null || auth != null || transaction != null || kitQuestion != null || purchaseCommitTask != null || pendingAckTransaction != null;
 
     internal static void Initialize(Harmony harmony, ManualLogSource logger)
     {
@@ -704,6 +711,7 @@ internal static class NativeShop
                 catch (Exception error) { Refuse("control identity: " + (error.InnerException ?? error).Message); return false; }
             };
             installed = !failed;
+            asyncPurchaseCommit = true;
             if (!option.Value) Trace("disabled by Shop.NativeShop");
         }
         catch (Exception error) { Fail("registration", error); }
@@ -1071,6 +1079,7 @@ internal static class NativeShop
     private static MethodInfo Method(Type type, string name) =>
         (MethodInfo)Member(type, name);
     private static MethodInfo Method(string type, string name) => (MethodInfo)bindings[type + "." + name].Value;
+    private static FieldInfo BoundField(string type, string name) => (FieldInfo)bindings[type + "." + name].Value;
     private static void Hook(Harmony harmony, string type, string target, string prefix, bool postfix = false, bool finalizer = false, bool iteratorTranspiler = false)
     {
         try
@@ -1261,7 +1270,7 @@ internal static class NativeShop
     {
         if (!Isolated) return true;
         // A second order while one is pending is dropped without touching the pending purchase.
-        bool pending = transaction != null || confirmation != null;
+        bool pending = transaction != null || confirmation != null || purchaseCommitTask != null || pendingAckTransaction != null;
         try
         {
             var product = __0 == null ? null : Read(__0, "Product") as ProductDataModel;
@@ -1291,7 +1300,7 @@ internal static class NativeShop
         try
         {
             if (__0 == null || !NativeShopPurchase.TryProduct(__0.PmtId, out var local)) return true; // GuardPurchase refuses foreign orders.
-            if (transaction != null || confirmation != null) { Trace("click ignored: purchase pending"); return false; }
+            if (transaction != null || confirmation != null || purchaseCommitTask != null || pendingAckTransaction != null) { Trace("click ignored: purchase pending"); return false; }
             if (kitQuestion != null) { Trace("click ignored: deck kit question open"); return false; }
             if (!NativeShopPurchase.QuantityAllowed(local, __3)) { Refuse("purchase click quantity " + __3 + " for " + local.Id); return false; }
             // Packs are the one repeatable kind and are bought from their page, which stays open under the purchase window:
@@ -1401,6 +1410,8 @@ internal static class NativeShop
         }
     }
     private static bool? kitBadgeShown;
+    private static MethodInfo shopButtonStatusGet;
+    private static FieldInfo shopButtonDataModelField;
     private static bool StoreKitBadge(ref bool __result)
     {
         if (!Isolated) return true;
@@ -1428,8 +1439,11 @@ internal static class NativeShop
     {
         if (!Enabled || !ready || Profile == null) return;
         bool want = KitBadge;
-        object status = Method("ShopButtonStatus", "Get").Invoke(null, null); // ShopButtonStatus is internal to the client
-        var model = status == null ? null : Read(status, "m_shopButtonDataModel") as ShopButtonDataModel;
+        if (shopButtonStatusGet == null) shopButtonStatusGet = Method("ShopButtonStatus", "Get"); // ShopButtonStatus is internal to the client
+        object status = shopButtonStatusGet.Invoke(null, null);
+        if (status != null && shopButtonDataModelField == null)
+            shopButtonDataModelField = BoundField("ShopButtonStatus", "m_shopButtonDataModel");
+        var model = status == null ? null : shopButtonDataModelField?.GetValue(status) as ShopButtonDataModel;
         if (model != null && model.HasNewItems != want) { model.HasNewItems = want; Trace("kit badge " + (want ? "on" : "off")); }
         if (kitBadgeShown == want || products == null) return;
         kitBadgeShown = want;
@@ -1490,7 +1504,7 @@ internal static class NativeShop
             if (ignored != null) { Trace("tile " + ignored + " ignored"); return false; }
             // A tile under the open purchase window (the press that dismisses it can reach the tile) must not queue an
             // order: the native purchase coroutine would run it after the acknowledgement, a second unasked purchase.
-            if (transaction != null || confirmation != null || auth != null) { Trace("tile click ignored: purchase window open"); return false; }
+            if (transaction != null || confirmation != null || auth != null || purchaseCommitTask != null || pendingAckTransaction != null) { Trace("tile click ignored: purchase window open"); return false; }
             if (!Enabled || !ready || products == null) { Refuse("tile click while shop unavailable"); return false; }
             var product = products.GetProductDataModel(shown.PmtId);
             if (!ValidProduct(product)) { Refuse("tile click on stale catalogue"); return false; }
@@ -1540,7 +1554,8 @@ internal static class NativeShop
     }
     private static void Equip(LocalShopProduct local)
     {
-        if (transaction != null || confirmation != null) { Trace("equip ignored: purchase pending"); return; }
+        if (transaction != null || confirmation != null || purchaseCommitTask != null || pendingAckTransaction != null) { Trace("equip ignored: purchase pending"); return; }
+        object previousLedger = Profile.LedgerIdentity;
         try
         {
             if (local.Kind == "HubTheme") Profile.SelectHubTheme(local.HubTheme);
@@ -1549,7 +1564,7 @@ internal static class NativeShop
             Trace("equipped " + local.Id);
         }
         catch (Exception error) { Refuse("equip " + local.Id + ": " + (error.InnerException ?? error).Message); return; }
-        RecoverStep("equip refresh", () => { RefreshPrices(); products.UpdateProductStatus(); });
+        RecoverStep("equip refresh", () => RefreshKind(local.Kind, previousLedger));
         if (local.Kind == "HubTheme") RecoverStep("theme notice", () => ThemeNotice(local.HubTheme));
     }
     // A classic box takes a new theme live (when the shop closes); any other change waits for the next start.
@@ -1756,6 +1771,7 @@ internal static class NativeShop
         if (!Isolated) return;
         try
         {
+            PollPendingCommit();
             try { ExpireTilePress(); }
             catch (Exception error) { pressClickable = null; Refuse("tile press expiry: " + error.Message); } // Fails closed: no click.
             try { NativeShopViewport.Tick(Shop.Get()); }
@@ -1887,7 +1903,7 @@ internal static class NativeShop
     internal static string DisplayName(LocalShopProduct product)
     {
         if (product.Kind != "Recipe") return product.Description;
-        try { return NativeShopDecks.DisplayName(product, LocalShop.Default.Recipe(product.RecipeId)); }
+        try { return NativeShopDecks.DisplayName(product, LocalShop.Default.RecipeRef(product.RecipeId)); }
         catch (Exception error) { Refuse("recipe title " + product.Id + ": " + (error.InnerException ?? error).Message); return product.Description; }
     }
     private static PegasusUtil.ProductType ItemType(LocalShopProduct product)
@@ -2079,6 +2095,31 @@ internal static class NativeShop
         if (product.Kind == "Pet") return product.Pet == null || NativeUIProbe.PetEntryValid(product);
         return !string.IsNullOrEmpty(GameDbf.Booster.GetRecord(id)?.StorePrefab);
     }
+    private static bool UpdateProductAvailability(ProductDataModel product, bool available)
+    {
+        var previous = product.Availability;
+        // ValidProduct proves the PMT maps to an offered product with the current ledger quote.
+        var local = available && ValidProduct(product) ? NativeShopPurchase.Product(product.PmtId) : null;
+        // A blocked deck or recipe (e.g. full deck tray) stays visible as LOCKED: hiding it would break the
+        // deck-then-recipe rows of the class tabs (owner 2026-10-29). Purchase still refuses it via Blocker.
+        int price = local != null && local.Kind == "Deck" ? Profile.PurchasePrice(local.Id) : 0;
+        product.Availability = local == null ? ProductAvailability.RESTRICTED
+            : NativeShopPurchase.Owned(Profile, local, price) ? ProductAvailability.ALREADY_OWNED
+            : NativeShopPurchase.Blocker(Profile, local) == null ? ProductAvailability.CAN_PURCHASE
+            : local.Kind == "Deck" || local.Kind == "Recipe" ? ProductAvailability.LOCKED : ProductAvailability.RESTRICTED;
+        return (previous == ProductAvailability.RESTRICTED) != (product.Availability == ProductAvailability.RESTRICTED);
+    }
+    private static void UpdateAvailabilitySubset(IEnumerable<LocalShopProduct> subset)
+    {
+        if (products == null) return;
+        bool available = Enabled && Prerequisite() == null, visibility = false;
+        foreach (var local in subset)
+        {
+            var model = products.GetProductDataModel(NativeShopPurchase.PmtId(local));
+            if (model != null) visibility |= UpdateProductAvailability(model, available);
+        }
+        if (visibility) products.Catalog.MarkProductDataAsDirty();
+    }
     private static bool UpdateAvailability(ProductCatalog __instance)
     {
         if (!Isolated) return true;
@@ -2087,18 +2128,7 @@ internal static class NativeShop
             Write(__instance, "m_hasUpdatedProductStatusOnce", true);
             bool available = Enabled && Prerequisite() == null, visibility = false;
             foreach (var product in __instance.Products)
-            {
-                var previous = product.Availability;
-                // ValidProduct proves the PMT maps to an offered product with the current ledger quote.
-                var local = available && ValidProduct(product) ? NativeShopPurchase.Product(product.PmtId) : null;
-                // A blocked deck or recipe (e.g. full deck tray) stays visible as LOCKED: hiding it would break the
-                // deck-then-recipe rows of the class tabs (owner 2026-10-29). Purchase still refuses it via Blocker.
-                product.Availability = local == null ? ProductAvailability.RESTRICTED
-                    : NativeShopPurchase.Owned(Profile, local, Profile.PurchasePrice(local.Id)) ? ProductAvailability.ALREADY_OWNED
-                    : NativeShopPurchase.Blocker(Profile, local) == null ? ProductAvailability.CAN_PURCHASE
-                    : local.Kind == "Deck" || local.Kind == "Recipe" ? ProductAvailability.LOCKED : ProductAvailability.RESTRICTED;
-                visibility |= (previous == ProductAvailability.RESTRICTED) != (product.Availability == ProductAvailability.RESTRICTED);
-            }
+                visibility |= UpdateProductAvailability(product, available);
             // Pinned PopulateSectionsFromNetSections hides RESTRICTED products; Shop.Open repopulates dirty sections.
             if (visibility) __instance.MarkProductDataAsDirty();
         }
@@ -2610,29 +2640,122 @@ internal static class NativeShop
         return (ProductInfo)args[1];
     }
 
+    private static void RefreshProduct(LocalShopProduct local)
+    {
+        long pmtId = NativeShopPurchase.PmtId(local);
+        int price = Profile.PurchasePrice(local.Id);
+        int quote = Quote(local);
+        var model = products.GetProductDataModel(pmtId);
+        bool priceChanged = model == null || model.Prices == null || model.Prices.Count != 1 || model.Prices[0] == null
+            || model.Prices[0].Currency != CurrencyType.GOLD || model.Prices[0].Amount != quote;
+        ProductInfo info = null;
+        if (!priceChanged)
+        {
+            try { info = FindInfo(pmtId); }
+            catch (InvalidOperationException) { priceChanged = true; }
+            catch (KeyNotFoundException) { priceChanged = true; }
+        }
+        if (priceChanged)
+        {
+            NativeClientApi.UpdateShopProduct(products, BuildBundle(local, quote));
+            info = FindInfo(pmtId);
+            model = products.GetProductDataModel(pmtId)
+                ?? throw new InvalidOperationException("Missing local ProductDataModel after update.");
+        }
+        // Deck pages show this in their text panel: owned/missing copies follow every quote rebuild; a text
+        // failure only falls back to the generic description.
+        string description = Description(local, price);
+        if (local.Kind == "Recipe" || local.Kind == "Deck") RecoverStep("deck details " + local.Id, () => description = DeckDetails(local, price));
+        if (priceChanged || info.Description != description)
+        {
+            Write(info, "Description", description);
+            model.Description = info.Description;
+        }
+        if (priceChanged && model.Prices != null)
+        {
+            if (model.Prices.Count == 0) model.Prices.Add(info.GetPriceDataModel(CurrencyType.GOLD));
+            else model.Prices[0] = info.GetPriceDataModel(CurrencyType.GOLD);
+        }
+        if (NativeShopPurchase.IsSelectable(local))
+        {
+            string name = NativeShopPurchase.TileName(local, NativeShopPurchase.Owned(Profile, local, price), NativeShopPurchase.Equipped(Profile, local));
+            if (model.Name != name) model.Name = name;
+        }
+    }
+
     private static void RefreshPrices()
     {
         NativeShopPurchase.CatalogueVersion++; // Quotes and models change below, even if a step throws.
         priceRefresh.Invalidate(); // Only a refresh that completes marks the models fresh.
         object profile = Profile, ledger = Profile.LedgerIdentity, shop = LocalShop.Default;
-        foreach (var local in NativeShopPurchase.Products)
-        {
-            int price = Profile.PurchasePrice(local.Id);
-            var bundle = BuildBundle(local, Quote(local));
-            NativeClientApi.UpdateShopProduct(products, bundle);
-            var info = FindInfo(NativeShopPurchase.PmtId(local));
-            // Deck pages show this in their text panel: owned/missing copies follow every quote rebuild; a text
-            // failure only falls back to the generic description.
-            string description = Description(local, price);
-            if (local.Kind == "Recipe" || local.Kind == "Deck") RecoverStep("deck details " + local.Id, () => description = DeckDetails(local, price));
-            Write(info, "Description", description);
-            var model = products.GetProductDataModel(NativeShopPurchase.PmtId(local));
-            model.Prices[0] = info.GetPriceDataModel(CurrencyType.GOLD);
-            model.Description = info.Description;
-            if (NativeShopPurchase.IsSelectable(local))
-                model.Name = NativeShopPurchase.TileName(local, NativeShopPurchase.Owned(Profile, local, price), NativeShopPurchase.Equipped(Profile, local));
-        }
+        foreach (var local in NativeShopPurchase.Products) RefreshProduct(local);
         priceRefresh.Complete(profile, ledger, shop, products, NativeShopPurchase.CatalogueVersion);
+    }
+
+    private static void RefreshKind(string kind, object previousLedger)
+    {
+        if (!priceRefresh.IsFresh(Profile, previousLedger, LocalShop.Default, products, NativeShopPurchase.CatalogueVersion))
+        {
+            RefreshPrices();
+            products.UpdateProductStatus();
+            return;
+        }
+        NativeShopPurchase.CatalogueVersion++;
+        priceRefresh.Invalidate();
+        object profile = Profile, ledger = Profile.LedgerIdentity, shop = LocalShop.Default;
+        var changed = new List<LocalShopProduct>();
+        foreach (var local in NativeShopPurchase.Products)
+            if (local.Kind == kind) { RefreshProduct(local); changed.Add(local); }
+        priceRefresh.Complete(profile, ledger, shop, products, NativeShopPurchase.CatalogueVersion);
+        UpdateAvailabilitySubset(changed);
+    }
+
+    private static void RefreshAfterPurchase(LocalPurchaseReceipt receipt, object previousLedger)
+    {
+        if (receipt == null)
+        {
+            bool shopOpen = Shop.Get() != null && Shop.Get().IsOpen();
+            bool ledgerUnchanged = previousLedger != null && ReferenceEquals(Profile.LedgerIdentity, previousLedger);
+            if (!shopOpen)
+            {
+                if (!ledgerUnchanged) priceRefresh.Invalidate();
+                return;
+            }
+            if (ledgerUnchanged && priceRefresh.IsFresh(Profile, previousLedger, LocalShop.Default, products, NativeShopPurchase.CatalogueVersion) && ModelPricesMatch())
+                return;
+            RefreshPrices();
+            products.UpdateProductStatus();
+            return;
+        }
+        bool wasFresh = priceRefresh.IsFresh(Profile, previousLedger, LocalShop.Default, products, NativeShopPurchase.CatalogueVersion);
+        bool isShopOpen = Shop.Get() != null && Shop.Get().IsOpen();
+        if (!wasFresh && isShopOpen)
+        {
+            RefreshPrices();
+            products.UpdateProductStatus();
+            return;
+        }
+        NativeShopPurchase.CatalogueVersion++;
+        priceRefresh.Invalidate();
+        object profile = Profile, ledger = Profile.LedgerIdentity, shop = LocalShop.Default;
+        var changed = new List<LocalShopProduct>();
+        if (receipt.Kind == "Deck" || receipt.Kind == "Recipe" || receipt.KitId != null || receipt.Granted.Cards.Count != 0)
+        {
+            foreach (var local in NativeShopPurchase.Products)
+                if (local.Kind == "Deck" || local.Kind == "Recipe") { RefreshProduct(local); changed.Add(local); }
+        }
+        else if (receipt.Kind == "HubTheme" || receipt.Kind == "Board" || receipt.Kind == "Pet")
+        {
+            foreach (var local in NativeShopPurchase.Products)
+                if (local.Kind == receipt.Kind) { RefreshProduct(local); changed.Add(local); }
+        }
+        else
+        {
+            foreach (var local in NativeShopPurchase.Products)
+                if (local.Id == receipt.ProductId) { RefreshProduct(local); changed.Add(local); break; }
+        }
+        if (wasFresh) priceRefresh.Complete(profile, ledger, shop, products, NativeShopPurchase.CatalogueVersion);
+        UpdateAvailabilitySubset(changed);
     }
     private static readonly NativeShopRefreshState priceRefresh = new NativeShopRefreshState();
     // Open skip decision: the memoized inputs are unchanged AND every offer's native model still carries the memoized quote
@@ -2931,9 +3054,10 @@ internal static class NativeShop
             if (!shopOpen) {
                 var cardBack = ActiveCollectionController(() => CardBackInfoManager.Get(), ref collectionLookupFailed);
                 var heroSkin = ActiveCollectionController(() => HeroSkinInfoManager.Get(), ref collectionLookupFailed);
-                collection = ReferenceEquals(cardBack, collectionPurchase) ? heroSkin ?? cardBack : cardBack ?? heroSkin;
+                var activeCollection = collectionPurchase ?? pendingAckCollection;
+                collection = ReferenceEquals(cardBack, activeCollection) ? heroSkin ?? cardBack : cardBack ?? heroSkin;
             }
-            if (transaction != null || (__0 != null && !requests.Add(__0)))
+            if (transaction != null || purchaseCommitTask != null || pendingAckTransaction != null || (__0 != null && !requests.Add(__0)))
             { Refuse("buy busy or duplicate request"); return false; }
             if (collectionLookupFailed) throw new InvalidOperationException("Collection caller unavailable.");
             if (!Enabled || !ready || __0 == null)
@@ -2977,7 +3101,7 @@ internal static class NativeShop
             sequence = NativeShopPurchase.NextTransactionId(Profile, sequence, DateTime.UtcNow.Ticks);
             transaction = new Transaction(sequence, __0.PmtProductId, PegasusShared.BattlePayProvider.BP_PROVIDER_BLIZZARD);
             collectionPurchase = collection;
-            committed = successSent = resultShown = false; purchaseBegan = Time.realtimeSinceStartup;
+            committed = successSent = resultShown = purchaseRefreshed = false; purchaseBegan = Time.realtimeSinceStartup;
             Write(__instance, "m_pendingProductPurchaseArgs", new BuyProductEventArgs(__0.PmtProductId, CurrencyType.GOLD, quantity, true));
             Write(__instance, "m_activeTransaction", transaction); EnumValue(__instance, "Status", "WAIT_BLIZZARD_CHECKOUT");
             Call(__instance, "SetCanTapOutConfirmationUI", true); __instance.BlockStoreInterface();
@@ -2985,14 +3109,14 @@ internal static class NativeShop
         }
         catch (Exception error) {
             Refuse("buy: " + (error.InnerException ?? error).Message);
-            RecoverStep("purchase refresh", () => { RefreshWallet(); RefreshPrices(); products.UpdateProductStatus(); });
+            RecoverStep("purchase refresh", () => { RefreshWallet(); RefreshAfterPurchase(null, Profile?.LedgerIdentity); });
             // Native failure queues ShowAuthDialog(null) without an active transaction.
             if (transaction == null) RecoverUI();
             else purchaseFailure = (error.InnerException ?? error).Message;
         }
         finally
         {
-            if (collection != null && !ReferenceEquals(collection, collectionPurchase))
+            if (collection != null && !ReferenceEquals(collection, collectionPurchase) && !ReferenceEquals(collection, pendingAckCollection))
             {
                 RecoverStep("collection refusal", () => RefuseCollectionPurchase(__instance, collection));
                 if (refusalPopup != null) RecoverStep("collection refusal popup", refusalPopup);
@@ -3004,6 +3128,21 @@ internal static class NativeShop
     {
         if (transaction == null) return;
         if (!Enabled) { RecoverUI(); return; }
+        if (purchaseCommitTask != null)
+        {
+            if (purchaseCommitTask.IsCompleted)
+            {
+                if (!committed && !successSent) TickPurchase();
+            }
+            else if (Time.realtimeSinceStartup - purchaseBegan >= Timeout)
+            {
+                Fail("purchase timeout", new InvalidOperationException("purchase save timed out; recovery will finalize when disk completes"));
+                RecoverUI();
+                return;
+            }
+            else return;
+        }
+        if (transaction == null) return;
         if (Time.realtimeSinceStartup - purchaseBegan >= Timeout)
         {
             if (resultShown) Acknowledge(StoreManager.Get(), committed, transaction);
@@ -3039,12 +3178,59 @@ internal static class NativeShop
         {
             try
             {
-                if (!Enabled || !ready || Profile.Pending != null
-                    || NativeShopPurchase.Blocker(Profile, NativeShopPurchase.Product(transaction.PMTProductID.GetValueOrDefault())) != null
-                    || LocalLadder.Screen == "Playing" || LocalLadder.Screen == "Starting")
-                    throw new InvalidOperationException("local purchase context changed while loading");
-                purchaseReceipt = purchases.Commit(Profile, transaction.ID, transaction.PMTProductID.GetValueOrDefault(), "XSH", purchaseQuantity, purchasePrice, purchaseKit);
-                committed = true;
+                if (purchaseCommitTask == null)
+                {
+                    if (!Enabled || !ready || Profile.Pending != null
+                        || NativeShopPurchase.Blocker(Profile, NativeShopPurchase.Product(transaction.PMTProductID.GetValueOrDefault())) != null
+                        || LocalLadder.Screen == "Playing" || LocalLadder.Screen == "Starting")
+                        throw new InvalidOperationException("local purchase context changed while loading");
+                    purchasePreviousLedger = Profile.LedgerIdentity;
+                    if (!asyncPurchaseCommit)
+                    {
+                        purchaseReceipt = purchases.Commit(Profile, transaction.ID, transaction.PMTProductID.GetValueOrDefault(), "XSH", purchaseQuantity, purchasePrice, purchaseKit);
+                        committed = true;
+                    }
+                    else
+                    {
+                        var local = NativeShopPurchase.Product(transaction.PMTProductID.GetValueOrDefault());
+                        if (transaction.ID <= 0 || purchasePrice < 0 || purchasePrice > int.MaxValue || !NativeShopPurchase.QuantityAllowed(local, purchaseQuantity))
+                            throw new InvalidOperationException("Invalid local gold purchase.");
+                        preparedPurchase = Profile.PreparePurchase(local.Id, purchaseQuantity, (int)purchasePrice,
+                            transaction.ID.ToString(System.Globalization.CultureInfo.InvariantCulture), purchaseKit);
+                        if (preparedPurchase.IsReplay)
+                        {
+                            purchaseReceipt = preparedPurchase.Receipt;
+                            preparedPurchase = null;
+                            committed = true;
+                        }
+                        else
+                        {
+                            preparedProfile = Profile;
+                            purchaseCommitTask = preparedProfile.BeginPreparedPurchaseCommit(preparedPurchase);
+                            return;
+                        }
+                    }
+                }
+                else
+                {
+                    if (!purchaseCommitTask.IsCompleted) return;
+                    var task = purchaseCommitTask;
+                    var prepared = preparedPurchase;
+                    var owner = preparedProfile;
+                    purchaseCommitTask = null;
+                    preparedPurchase = null;
+                    preparedProfile = null;
+                    LocalProfile.CommitWriteResult written;
+                    try { written = task.GetAwaiter().GetResult(); }
+                    catch
+                    {
+                        owner?.AbortPreparedPurchase(prepared);
+                        throw;
+                    }
+                    purchaseReceipt = owner.CompletePreparedPurchase(prepared, written);
+                    committed = true;
+                    purchaseBegan = Time.realtimeSinceStartup;
+                }
                 // A bought theme is equipped by the ledger; its notice follows the purchase window (Tick).
                 if (purchaseReceipt.Granted.HubTheme != null) themeNoticeAfterPurchase = purchaseReceipt.Granted.HubTheme;
                 Trace("commit ok transaction " + transaction.ID + " gold " + Profile.Gold + " packs " + Profile.UnopenedPacks
@@ -3052,15 +3238,29 @@ internal static class NativeShop
             }
             catch (Exception error)
             {
-                RecoverStep("purchase refresh", () => { RefreshWallet(); RefreshPrices(); products.UpdateProductStatus(); });
+                if (preparedPurchase != null)
+                {
+                    var failedPrepared = preparedPurchase;
+                    var failedOwner = preparedProfile ?? Profile;
+                    preparedPurchase = null;
+                    preparedProfile = null;
+                    purchaseCommitTask = null;
+                    failedOwner?.AbortPreparedPurchase(failedPrepared);
+                }
+                RecoverStep("purchase refresh", () => { RefreshWallet(); RefreshAfterPurchase(null, purchasePreviousLedger); });
                 Call(store, "HandleCommercePurchaseFailure", (error.InnerException ?? error).Message);
                 successSent = true; Refuse("commit failed: " + (error.InnerException ?? error).Message); return;
             }
         }
         try
         {
-            NativeUIProbe.RefreshShopPurchase(purchaseReceipt);
-            RefreshWallet(); RefreshPrices(); products.UpdateProductStatus();
+            if (!purchaseRefreshed || !ReferenceEquals(purchasePreviousLedger, Profile.LedgerIdentity))
+            {
+                NativeUIProbe.RefreshShopPurchase(purchaseReceipt);
+                RefreshWallet(); RefreshAfterPurchase(purchaseReceipt, purchasePreviousLedger);
+                purchaseRefreshed = true;
+                purchasePreviousLedger = Profile.LedgerIdentity;
+            }
             var success = Method(typeof(StoreManager), "HandlePurchaseSuccess");
             var constructor = (ConstructorInfo)bindings["Blizzard.Commerce.TransactionData..ctor"].Value;
             object productId = Method("Blizzard.Commerce.ProductId", "CreateFrom").Invoke(null, new object[] { transaction.PMTProductID.GetValueOrDefault() });
@@ -3113,6 +3313,13 @@ internal static class NativeShop
         {
             if (transaction == null || __1 == null || __1.ID != transaction.ID || __1.PMTProductID != transaction.PMTProductID)
             { Refuse("foreign or duplicate acknowledgement"); return false; }
+            if (purchaseCommitTask != null)
+            {
+                purchaseWindowAt = Time.realtimeSinceStartup;
+                Refuse("premature acknowledgement while commit is pending");
+                RecoverUI();
+                return false;
+            }
             purchaseWindowAt = Time.realtimeSinceStartup; // Pack-tile cooldown also restarts when the window closes.
             ((HashSet<long>)Read(__instance, "m_transactionIDsConclusivelyHandled")).Add(__1.ID);
             object bundle = FindInfo(__1.PMTProductID.GetValueOrDefault());
@@ -3120,7 +3327,7 @@ internal static class NativeShop
             Write(__instance, "m_activeTransaction", null); Write(__instance, "m_pendingProductPurchaseArgs", null);
             EnumValue(__instance, "Status", "READY");
             var completedAuth = auth;
-            transaction = null; auth = null; collectionPurchase = null;
+            transaction = null; auth = null; collectionPurchase = null; purchaseRefreshed = false;
             try { callback?.DynamicInvoke(bundle, PaymentMethod.VIRTUAL_CURRENCY); }
             finally
             {
@@ -3135,15 +3342,129 @@ internal static class NativeShop
         catch (Exception error) { Fail("ack", error); RecoverUI(); }
         return false;
     }
+    private static void DispatchDeferredAck(bool success, Transaction tx, object collection)
+    {
+        if (tx != null) purchaseWindowAt = Time.realtimeSinceStartup;
+        var store = StoreManager.Get();
+        if (store != null && tx != null)
+        {
+            RecoverStep(success ? "deferred purchase success ack" : "deferred purchase failure ack", () =>
+            {
+                ((HashSet<long>)Read(store, "m_transactionIDsConclusivelyHandled")).Add(tx.ID);
+                object bundle = null;
+                try { bundle = FindInfo(tx.PMTProductID.GetValueOrDefault()); } catch { }
+                var callback = Read(store, success ? "OnSuccessfulPurchaseAck" : "OnFailedPurchaseAck") as Delegate;
+                callback?.DynamicInvoke(bundle, PaymentMethod.VIRTUAL_CURRENCY);
+            });
+        }
+        if (collection != null)
+        {
+            RecoverStep("deferred collection ack", () =>
+            {
+                if (!(bool)Read(collection, "m_isStoreTransactionActive")) return;
+                if (!success && store != null) RefuseCollectionPurchase(store, collection);
+                else
+                {
+                    Write(collection, "m_isStoreTransactionActive", false);
+                    if (!success) Call(collection, "OnFailedPurchaseAck", null, PaymentMethod.VIRTUAL_CURRENCY);
+                }
+            });
+        }
+    }
+    // Non-blocking completion check for any orphaned async commit after RecoverUI.
+    private static void PollPendingCommit()
+    {
+        var task = purchaseCommitTask;
+        if (task == null || !task.IsCompleted) return;
+        if (transaction != null && !committed) return; // TickPurchaseWait/TickPurchase consumes active transactions.
+        var prepared = preparedPurchase;
+        var owner = preparedProfile;
+        var pendingTx = pendingAckTransaction;
+        var pendingCollection = pendingAckCollection;
+        purchaseCommitTask = null;
+        preparedPurchase = null;
+        preparedProfile = null;
+        pendingAckTransaction = null;
+        pendingAckCollection = null;
+        bool succeeded = false;
+        try
+        {
+            if (task.Status == System.Threading.Tasks.TaskStatus.RanToCompletion && prepared != null && owner != null)
+            {
+                var receipt = owner.CompletePreparedPurchase(prepared, task.Result);
+                succeeded = true;
+                if (ReferenceEquals(owner, Profile))
+                {
+                    if (receipt.Granted.HubTheme != null) themeNoticeAfterPurchase = receipt.Granted.HubTheme;
+                    RecoverStep("late purchase projection", () => NativeUIProbe.RefreshShopPurchase(receipt));
+                    RecoverStep("late purchase refresh", () => { RefreshWallet(); RefreshAfterPurchase(receipt, purchasePreviousLedger); });
+                }
+            }
+            else owner?.AbortPreparedPurchase(prepared);
+        }
+        catch (Exception error)
+        {
+            if (!succeeded) owner?.AbortPreparedPurchase(prepared);
+            Refuse("late purchase completion: " + (error.InnerException ?? error).Message);
+        }
+        DispatchDeferredAck(succeeded, pendingTx, pendingCollection);
+        if (succeeded) RecoverStep("late pack stepper refresh", RefreshPackStepperAfterPurchase);
+    }
     private static void RecoverUI()
     {
         // Clear ownership first: callbacks from Hide/cancel must not finish this purchase twice.
         var pendingConfirmation = confirmation; confirmation = null;
         var pendingAuth = auth; auth = null;
-        var pendingTransaction = transaction; transaction = null; collectionPurchase = null;
+        var pendingTransaction = transaction; transaction = null;
+        var pendingCollection = collectionPurchase; collectionPurchase = null;
+        purchaseRefreshed = false;
         var pendingPopup = localConfirmation; localConfirmation = null;
         var pendingKit = kitQuestion; kitQuestion = null; kitHooked = null; kitProduct = null; kitRelease.Reset(); kits.Cancel(); purchaseKit = null;
         bool wasOpening = opening; opening = false;
+        bool commitPending = false;
+        if (purchaseCommitTask != null)
+        {
+            if (purchaseCommitTask.IsCompleted)
+            {
+                var task = purchaseCommitTask;
+                var prepared = preparedPurchase;
+                var owner = preparedProfile;
+                pendingTransaction = pendingTransaction ?? pendingAckTransaction;
+                pendingCollection = pendingCollection ?? pendingAckCollection;
+                purchaseCommitTask = null;
+                preparedPurchase = null;
+                preparedProfile = null;
+                pendingAckTransaction = null;
+                pendingAckCollection = null;
+                try
+                {
+                    if (task.Status == System.Threading.Tasks.TaskStatus.RanToCompletion && prepared != null && owner != null)
+                    {
+                        purchaseReceipt = owner.CompletePreparedPurchase(prepared, task.Result);
+                        committed = true;
+                        if (ReferenceEquals(owner, Profile))
+                        {
+                            if (purchaseReceipt.Granted.HubTheme != null) themeNoticeAfterPurchase = purchaseReceipt.Granted.HubTheme;
+                            RecoverStep("recovered purchase projection", () => NativeUIProbe.RefreshShopPurchase(purchaseReceipt));
+                            RecoverStep("recovered purchase refresh", () => { RefreshWallet(); RefreshAfterPurchase(purchaseReceipt, purchasePreviousLedger); });
+                        }
+                    }
+                    else owner?.AbortPreparedPurchase(prepared);
+                }
+                catch (Exception error)
+                {
+                    if (!committed) owner?.AbortPreparedPurchase(prepared);
+                    Refuse("drain pending purchase: " + (error.InnerException ?? error).Message);
+                }
+            }
+            else
+            {
+                commitPending = true;
+                if (pendingTransaction != null) pendingAckTransaction = pendingTransaction;
+                if (pendingCollection != null) pendingAckCollection = pendingCollection;
+            }
+        }
+        bool wasCommitted = committed;
         RecoverStep("kit question dismiss", () => {
             if (pendingKit != null) DialogManager.Get()?.DismissAlertOrRemoveFromQueue(pendingKit.m_id);
         });
@@ -3160,13 +3481,6 @@ internal static class NativeShop
             RecoverStep("purchase status", () => EnumValue(store, "Status", "READY"));
             RecoverStep("tap out", () => Call(store, "SetCanTapOutConfirmationUI", true));
             RecoverStep("unblock", () => store.UnblockStoreInterface());
-            if (pendingTransaction != null)
-                RecoverStep("purchase failure", () => {
-                    ((HashSet<long>)Read(store, "m_transactionIDsConclusivelyHandled")).Add(pendingTransaction.ID);
-                    var callback = Read(store, "OnFailedPurchaseAck") as Delegate;
-                    object bundle = FindInfo(pendingTransaction.PMTProductID.GetValueOrDefault());
-                    callback?.DynamicInvoke(bundle, PaymentMethod.VIRTUAL_CURRENCY);
-                });
             if (wasOpening || !Enabled)
             {
                 RecoverStep("waiting store", () => Write(store, "m_waitingToShowStore", false));
@@ -3174,6 +3488,11 @@ internal static class NativeShop
             }
         }
         if (wasOpening && openingBox != null) RecoverStep("home state", () => Call(openingBox, "ChangeState", previousBoxState));
+        if (!commitPending && pendingTransaction != null)
+        {
+            DispatchDeferredAck(wasCommitted, pendingTransaction, pendingCollection);
+            if (wasCommitted) RecoverStep("recovered pack stepper refresh", RefreshPackStepperAfterPurchase);
+        }
     }
     private static void RecoverStep(string step, Action cleanup)
     {

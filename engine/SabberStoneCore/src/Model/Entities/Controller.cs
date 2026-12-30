@@ -253,9 +253,14 @@ namespace SabberStoneCore.Model.Entities
 		/// </summary>
 		/// <param name="game">The target <see cref="Game"/> instance.</param>
 		/// <param name="controller">The source <see cref="Controller"/></param>
+		internal int AnyEdgePlayEntityId;
+		internal int LastOutcastPlayTurn;
+
 		private Controller(in Game game, in Controller controller) : base(in game, controller)
 		{
 			Name = controller.Name;
+			AnyEdgePlayEntityId = controller.AnyEdgePlayEntityId;
+			LastOutcastPlayTurn = controller.LastOutcastPlayTurn;
 
 			Controller = this;
 
@@ -562,6 +567,7 @@ namespace SabberStoneCore.Model.Entities
                     if (Actions.QuestRules.CanActivateRift(this, rift, handCard))
                         allOptions.Add(new ActivateLocationTask(this, rift, handCard));
             foreach (var titan in BoardZone) allOptions.AddRange(Actions.TitanRules.Options(this,titan));
+            allOptions.AddRange(Actions.StarshipRules.Options(this));
             foreach (var god in BoardZone)
                 if (Actions.OldGodRules.CanActivate(this, god)) allOptions.Add(new ActivateOldGodTask(this, god));
             return allOptions;
@@ -619,9 +625,11 @@ namespace SabberStoneCore.Model.Entities
                         return;
                     }
                     bool chooseBoth = playable.ChooseOne && Actions.Generic.UsesChooseBoth(playable);
-                    Character[] targets = chooseBoth
-                        ? playable.ValidPlayTargets.Cast<Character>().ToArray()
-                        : GetTargets(card, playable.Card.Type);
+                    Character[] targets = Actions.PoweredAim.Dropped(playable)
+                        ? null
+                        : chooseBoth
+                            ? playable.ValidPlayTargets.Cast<Character>().ToArray()
+                            : GetTargets(card, playable.Card.Type);
                     if (targets != null && card.SourceTargetingPredicate != null)
                     {
                         var source = playable;
@@ -630,7 +638,7 @@ namespace SabberStoneCore.Model.Entities
 
                     if (BoardZone.IsFull && playable is Minion magnetic)
                     {
-                        if (targets != null && (targets.Length != 0 || card.MustHaveTargetToPlay)) return;
+                        if (targets != null && (targets.Length != 0 || Actions.QuickdrawRules.RequiresTarget(playable, card))) return;
                         for (int i = 0; i < BoardZone.SlotCount; i++)
                             if (MagneticTask.HostAt(magnetic, i) != null)
                                 allOptions.Add(PlayCardTask.Any(this, magnetic, null, i, subOption, skipPrePhase));
@@ -650,7 +658,7 @@ namespace SabberStoneCore.Model.Entities
 					{
 						if (targets.Length == 0)
 						{
-							if (chooseBoth ? !playable.IsValidPlayTarget(null) : card.MustHaveTargetToPlay)
+							if (chooseBoth ? !playable.IsValidPlayTarget(null) : Actions.QuickdrawRules.RequiresTarget(playable, card))
 								return;
 
 							if (playable is Minion || playable is BoardObject)

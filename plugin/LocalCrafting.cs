@@ -33,6 +33,11 @@ public sealed class CraftLedgerView
     public bool PackRevealPending;
     // Craft tokens a Normal craft may spend; null spends none (an infinite-dust profile never spends them).
     public LocalCardTokens Tokens;
+    // Optional per-(cardId, premium) owned counts (premium 1..3), disenchantable caps, and lifetime acquired counts
+    // for Mass Disenchant. When null, PlanMassDisenchant considers Normal copies only (existing callers unaffected).
+    public IReadOnlyDictionary<(string CardId, int Premium), int> PremiumCounts;
+    public IReadOnlyDictionary<(string CardId, int Premium), int> DisenchantablePremiumCounts;
+    public IReadOnlyDictionary<(string CardId, int Premium), int> PremiumAcquired;
 }
 public static class LocalCrafting
 {
@@ -42,7 +47,8 @@ public static class LocalCrafting
     private static readonly HashSet<string> CraftableIds = new HashSet<string>(
         // Fabled primaries and sideboard owners are ordinary legendaries here (owner 2026-10-30).
         LocalShop.StandardCollectionCards.Concat(LocalDecks.ClassicCards.Value).Concat(LocalDecks.WildCards.Value)
-            .Concat(LocalDecks.HallOfFameCollectionCards).Select(card => card.Id), StringComparer.Ordinal);
+            .Concat(LocalDecks.HallOfFameCollectionCards).Concat(LocalDecks.ExpertLegacyCollectionCards)
+            .Select(card => card.Id), StringComparer.Ordinal);
 
     private static readonly HashSet<string> GrantOnlyIds = new HashSet<string>(
         LocalWelcomeGift.HistoricalCardIds, StringComparer.Ordinal);
@@ -59,15 +65,17 @@ public static class LocalCrafting
     {
         if (string.IsNullOrEmpty(cardId)) return CraftIneligibility.UnknownCard;
         if (GrantOnlyIds.Contains(cardId)) return CraftIneligibility.GrantOnly;
-        if (LocalCardCatalog.IsCore(cardId)) return CraftIneligibility.CoreCard;
+        if (LocalCardCatalog.IsCore(cardId) && !LocalDecks.IsAdmittedWildCard(cardId)) return CraftIneligibility.CoreCard;
         if (!Definitions.TryGetValue(cardId, out var card)) return CraftIneligibility.UnknownCard;
         if (card[GameTag.PREMIUM] != 0) return CraftIneligibility.Premium;
         if (!PricedType(card)) return CraftIneligibility.HeroOrNonCard;
         if (!card.Collectible) return CraftIneligibility.NotCollectible;
-        if (card.Rarity == Rarity.FREE) return CraftIneligibility.FreeCard;
-        // The starter list is historical (#87): no fresh save owns its Classic/Basic cards, and the admitted Wild pack cards
-        // on it (CS2_181, EX1_091, EX1_402, EX1_556) are sold in Wild packs, so the ledger crafts and disenchants them too.
-        if (LocalEconomy.StarterCollection.ContainsKey(cardId) && !LocalDecks.IsAdmittedWildCard(cardId)) return CraftIneligibility.FreeCard;
+        if (card.Rarity == Rarity.FREE || LocalDecks.IsFreeLegacyCard(cardId)) return CraftIneligibility.FreeCard;
+        // The starter list is historical (#87): no fresh save owns its Classic/Basic cards. Admitted Wild pack cards
+        // (CS2_181, EX1_091, EX1_402, EX1_556) and non-free Expert/Hall of Fame collectibles (EX1_007, EX1_335, EX1_603,
+        // NEW1_012, EX1_284) are not granted to fresh saves, so the ledger crafts and disenchants them too.
+        if (LocalEconomy.StarterCollection.ContainsKey(cardId) && !LocalDecks.IsAdmittedWildCard(cardId)
+            && card.Set != CardSet.EXPERT1 && card.Set != CardSet.HOF) return CraftIneligibility.FreeCard;
         if (LocalDecks.HiddenClassicCard(cardId) || !CraftableIds.Contains(cardId)) return CraftIneligibility.NotInCraftableSets;
         return CraftIneligibility.None;
     }
@@ -278,7 +286,9 @@ public static class LocalCrafting
     internal static List<string> AssignOwnedPremiums(LocalCustomDeck deck, Func<string, int, int> owned, bool preferBest = false)
     {
         var changes = new List<string>();
-        var entries = deck.CardEntries.Concat(deck.Sideboards.SelectMany(board => board.CardEntries)).ToList();
+        var regularSideEntries = deck.Sideboards.SelectMany(board => board.CardEntries
+            .Where(card => !LocalDecks.IsVirtualSideboardCard(board.Source, card.Id)));
+        var entries = deck.CardEntries.Concat(regularSideEntries).ToList();
         var companions = new HashSet<string>(entries.SelectMany(card => LocalDecks.FabledBundle(card.Id)), StringComparer.Ordinal);
         foreach (var group in entries.Where(card => !companions.Contains(card.Id)).GroupBy(card => card.Id, StringComparer.Ordinal)) {
             var free = Enumerable.Range(0, 4).ToDictionary(premium => premium, premium => owned(group.Key, premium));
@@ -306,12 +316,24 @@ public static class LocalCrafting
                 changes.Add(card.Id + ":" + card.Premium + "->" + premium); card.Premium = premium;
             }
         }
+        // Virtual sideboard modules (Zilliax) mirror their owner's version in the deck and never consume ledger copies.
+        foreach (var board in deck.Sideboards) {
+            var owner = deck.CardEntries.FirstOrDefault(card => card.Id == board.Source);
+            if (owner == null) continue;
+            foreach (var card in board.CardEntries.Where(entry => LocalDecks.IsVirtualSideboardCard(board.Source, entry.Id))) {
+                if (card.Premium == owner.Premium) continue;
+                changes.Add(card.Id + ":" + card.Premium + "->" + owner.Premium);
+                card.Premium = owner.Premium;
+            }
+        }
         return changes;
     }
 
     internal static int MissingDeckSlots(LocalCustomDeck deck, Func<string, int, int> owned, bool normalToo = true)
     {
-        var entries = deck.CardEntries.Concat(deck.Sideboards.SelectMany(board => board.CardEntries)).ToList();
+        var regularSideEntries = deck.Sideboards.SelectMany(board => board.CardEntries
+            .Where(card => !LocalDecks.IsVirtualSideboardCard(board.Source, card.Id)));
+        var entries = deck.CardEntries.Concat(regularSideEntries).ToList();
         var bundled = new Dictionary<string, int>(StringComparer.Ordinal);
         foreach (var primary in entries.GroupBy(card => card.Id + ":" + card.Premium, StringComparer.Ordinal)) {
             var card = primary.First();
@@ -321,6 +343,7 @@ public static class LocalCrafting
                 bundled[key] = (bundled.TryGetValue(key, out int before) ? before : 0) + count;
             }
         }
+        // Virtual sideboard modules (Zilliax) are non-collectible and governed by owning the sideboard owner card in deck.CardEntries.
         return entries.GroupBy(card => card.Id + ":" + card.Premium, StringComparer.Ordinal).Sum(group => {
             var card = group.First();
             if (!normalToo && card.Premium == 0) return 0;
@@ -341,6 +364,10 @@ public static class LocalCrafting
                 var companion = allEntries.FirstOrDefault(entry => entry.Id == companionId && PremiumQuality(entry.Premium) < PremiumQuality(premium));
                 if (companion != null) companion.Premium = premium;
             }
+            foreach (var board in deck.Sideboards.Where(b => b.Source == cardId))
+                foreach (var module in board.CardEntries.Where(entry => LocalDecks.IsVirtualSideboardCard(board.Source, entry.Id)
+                    && PremiumQuality(entry.Premium) < PremiumQuality(premium)))
+                    module.Premium = premium;
         }
     }
 
@@ -441,6 +468,10 @@ public static class LocalCrafting
     public static int MassExtras(IReadOnlyDictionary<string, int> normalCounts, string cardId) =>
         Math.Max(0, (normalCounts != null && cardId != null && normalCounts.TryGetValue(cardId, out int count) ? count : 0) - Playset(cardId));
 
+    /// <summary>Sellable extra copies of one premium version: beyond playset and capped by DisenchantablePremiumCount.</summary>
+    public static int PremiumMassExtras(int owned, int disenchantable, string cardId) =>
+        Math.Min(Math.Max(0, owned - Playset(cardId)), Math.Max(0, disenchantable));
+
     public static CraftPlan PlanMassDisenchant(CraftLedgerView view)
     {
         if (!ValidView(view)) return Refuse("Invalid crafting ledger.");
@@ -455,9 +486,33 @@ public static class LocalCrafting
                 if (entry.Value < 0 || acquired < 0) return Refuse("Invalid card counts.");
                 int extras = checked(entry.Value - Playset(entry.Key));
                 if (extras <= 0) continue;
-                plan.DustDelta = checked(plan.DustDelta + (long)extras * value);
-                plan.Cards.Add(new CraftCardDelta { CardId = entry.Key, CountDelta = -extras,
+                plan.DustDelta = checked(plan.DustDelta + checked((long)extras * value));
+                plan.Cards.Add(new CraftCardDelta { CardId = entry.Key, Premium = 0, CountDelta = -extras,
                     CountBefore = entry.Value, AcquiredBefore = acquired, AcquiredAfter = acquired });
+            }
+            if (view.PremiumCounts != null)
+            {
+                foreach (var entry in view.PremiumCounts
+                    .OrderBy(pair => pair.Key.CardId, StringComparer.Ordinal)
+                    .ThenBy(pair => pair.Key.Premium))
+                {
+                    string cardId = entry.Key.CardId;
+                    int premium = entry.Key.Premium;
+                    if (premium < 1 || premium > 3) return Refuse("Invalid premium quality.");
+                    if (!TryGetPrice(cardId, premium, out _, out int value)) continue;
+                    if (entry.Value < 0) return Refuse("Invalid card counts.");
+                    int disenchantable = view.DisenchantablePremiumCounts != null
+                        && view.DisenchantablePremiumCounts.TryGetValue(entry.Key, out int cap) ? cap : 0;
+                    if (disenchantable < 0) return Refuse("Invalid disenchantable count.");
+                    int extras = PremiumMassExtras(entry.Value, disenchantable, cardId);
+                    if (extras <= 0) continue;
+                    int acquired = view.PremiumAcquired != null
+                        && view.PremiumAcquired.TryGetValue(entry.Key, out int acq) ? acq : 0;
+                    if (acquired < 0) return Refuse("Invalid card counts.");
+                    plan.DustDelta = checked(plan.DustDelta + checked((long)extras * value));
+                    plan.Cards.Add(new CraftCardDelta { CardId = cardId, Premium = premium, CountDelta = -extras,
+                        CountBefore = entry.Value, AcquiredBefore = acquired, AcquiredAfter = acquired });
+                }
             }
             if (plan.Cards.Count == 0) return Refuse("No extra copies to disenchant.");
             _ = checked(view.Dust + plan.DustDelta);

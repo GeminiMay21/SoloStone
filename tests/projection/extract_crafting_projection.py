@@ -73,7 +73,7 @@ profile = rematch[rematch.index('public sealed partial class LocalProfile'):]
 Path(sys.argv[1]).write_text('using System;\nusing System.Collections.Generic;\nusing System.Linq;\ninternal static partial class NativeUIProbe {\n' + '\n'.join(parts) + '\n}\ninternal static partial class NativeCrafting {\n' + synchronize + '\n}\n' + profile)
 
 cosmetics = (root / 'plugin/NativeCosmetics.cs').read_text()
-coin_methods = [block(cosmetics, r'    private static [^\n]+ ' + name + r'\(')
+coin_methods = [block(cosmetics, r'    (?:internal|private) static [^\n]+ ' + name + r'\(')
                 for name in ('CosmeticCoins', 'RefreshCoins', 'SelectLocalCoin')]
 if any(method is None for method in coin_methods):
     raise ValueError('Missing native coin projection method')

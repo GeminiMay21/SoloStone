@@ -3,12 +3,16 @@ partial class NativeShopProjectionHarness
 {
     private static LocalProfile Profile;
     private static Dictionary<long, LocalDeck> decks = new();
-    private static int grants, boosters, cosmetics, ranks, warnings;
+    private static int grants, boosters, cosmetics, pets, coins, cardBacks, heroSkins, ranks, warnings;
     private sealed class LogDouble { internal void LogWarning(string message) => warnings++; }
     private static LogDouble log = new();
     private static class NativeTestControl { internal static void AssertMainThread() { } }
     private static void PublishBoosters() => boosters++;
     private static void RefreshCosmetics() => cosmetics++;
+    private static void RefreshPets() => pets++;
+    private static void RefreshCoins() => coins++;
+    private static void RefreshCardBacks() => cardBacks++;
+    private static void RefreshHeroSkins() => heroSkins++;
     private static void AddNativeGrants(Dictionary<string, int> cards) {
         foreach (var pair in cards) { CollectionManager.Instance.Counts[pair.Key] = CollectionManager.Instance.GetTotalOwnedCount(pair.Key) + pair.Value; grants += pair.Value; }
     }
@@ -44,7 +48,7 @@ partial class NativeShopProjectionHarness
     {
         foreach (bool beforeCreation in new[] { true, false }) {
             using var profile = new LocalProfile(fresh("native-projection-" + beforeCreation, 100000));
-            Profile = profile; decks = new(); grants = boosters = cosmetics = ranks = 0;
+            Profile = profile; decks = new(); grants = boosters = cosmetics = pets = coins = cardBacks = heroSkins = ranks = 0;
             CollectionManager.Instance = new CollectionManager { Counts = profile.Collection.ToDictionary(x => x.Key, x => x.Value),
                 FailCreation = beforeCreation, FailValidation = !beforeCreation };
             var product = NativeShopPurchase.Products.First(p => p.Kind == "Deck");
@@ -64,11 +68,34 @@ partial class NativeShopProjectionHarness
                 .All(g => CollectionManager.Instance.GetTotalOwnedCount(g.Key) >= g.Count()), "native purchased deck has every card owned");
             check(CollectionManager.Instance.Creates == 1 && CollectionManager.Instance.GetDeck(receipt.Granted.DeckId.Value).Loaded,
                 "retry finishes saved deck once, beforeCreation=" + beforeCreation);
-            check(cosmetics == 2 && ranks == 2 && boosters == 3, "shared projection completes notifications after retry");
+            check(cosmetics == 0 && pets == 0 && coins == 0 && heroSkins == 0 && cardBacks == 2 && ranks == 2 && boosters == 0,
+                "deck projection scopes notifications and checks card backs for indirect achievement grants");
             int warningsBefore = warnings, cosmeticsBefore = cosmetics;
             profile.DeleteDraft(receipt.Granted.DeckId.Value);
             RefreshShopPurchase(receipt);
-            check(warnings == warningsBefore + 1 && cosmetics == cosmeticsBefore + 1, "deleted deck replay logs warning and still refreshes cosmetics");
+            check(warnings == warningsBefore + 1 && cosmetics == cosmeticsBefore, "deleted deck replay logs warning without redundant cosmetics refresh");
+        }
+        // Scoped refreshes for each non-deck product kind.
+        using (var profile = new LocalProfile(fresh("native-projection-scoped", 100000)))
+        {
+            Profile = profile; decks = new(); grants = boosters = cosmetics = pets = coins = cardBacks = heroSkins = ranks = 0;
+            CollectionManager.Instance = new CollectionManager { Counts = profile.Collection.ToDictionary(x => x.Key, x => x.Value) };
+            void BuyAndProject(string kind)
+            {
+                var p = NativeShopPurchase.Products.First(x => x.Kind == kind && profile.PurchasePrice(x.Id) > 0);
+                var r = new NativeShopPurchase().Commit(profile, profile.PurchaseSequence + 1000, NativeShopPurchase.PmtId(p), "XSH", 1, profile.PurchasePrice(p.Id));
+                RefreshShopPurchase(r);
+            }
+            BuyAndProject("Pack");
+            check(boosters == 1 && cosmetics == 0 && pets == 0 && coins == 0 && cardBacks == 0 && heroSkins == 0 && ranks == 0, "pack buy only publishes boosters");
+            BuyAndProject("Pet");
+            check(boosters == 1 && cosmetics == 0 && pets == 1 && coins == 0 && cardBacks == 0 && heroSkins == 0 && ranks == 0, "pet buy only refreshes pets");
+            BuyAndProject("Coin");
+            check(boosters == 1 && cosmetics == 0 && pets == 1 && coins == 1 && cardBacks == 0 && heroSkins == 0 && ranks == 0, "coin buy only refreshes coins");
+            BuyAndProject("CardBack");
+            check(boosters == 1 && cosmetics == 0 && pets == 1 && coins == 1 && cardBacks == 1 && heroSkins == 0 && ranks == 0, "card back buy only refreshes card backs");
+            BuyAndProject("HeroSkin");
+            check(boosters == 1 && cosmetics == 0 && pets == 1 && coins == 1 && cardBacks == 1 && heroSkins == 1 && ranks == 0, "hero skin buy only refreshes hero skins");
         }
         Profile = null;
     }

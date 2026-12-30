@@ -31,10 +31,12 @@ namespace SabberStoneCore.Kettle
         public const GameTag SummonSourceTag = (GameTag)1254;
         // Older decision tags belong to frozen engine histories; native transport filters their full range.
         private static bool IsFilteredSnapshotTag(GameTag tag) =>
-            Actions.TitansAnomalyRules.IsInternalTag(tag) || Actions.TitanRules.IsInternalTag(tag) || Actions.PlagueRules.IsInternalTag(tag)
+            Actions.TitansAnomalyRules.IsInternalTag(tag) || Actions.TitanRules.IsInternalTag(tag) || Actions.StarshipRules.IsInternalTag(tag) || Actions.PlagueRules.IsInternalTag(tag)
             || Actions.CombatRules.IsInternalTag(tag) || Actions.TurnQueueRules.IsInternalTag(tag) || Actions.RepeatRules.IsInternalTag(tag)
-            || tag == Actions.OutcastRules.PlayedFromEdgeTag || Actions.LeylineRules.IsInternalTag(tag) || Actions.ShatterRules.IsInternalTag(tag)
-            || Actions.HandProgressRules.IsInternalTag(tag) || Actions.CardClassRules.IsInternalTag(tag) || IsPrivateAdventureTag(tag);
+            || tag == Actions.OutcastRules.PlayedFromEdgeTag || tag == Actions.QuickdrawRules.PrimaryTag || tag == Actions.WeaponBorrowRules.BindingState || tag == Actions.StartOfTurnDecisionRules.LastTickTurnTag || Actions.ExcavateRules.IsInternalTag(tag) || Actions.LeylineRules.IsInternalTag(tag) || Actions.ShatterRules.IsInternalTag(tag)
+            || tag == Model.Entities.Playable.SequentialChooseBothTag || Actions.SpellDamageRules.IsInternalTag(tag)
+            || CardSets.Client.Adventures.Duels.DuelsHeroesBatch1.IsInternalTag(tag)
+            || Actions.HandProgressRules.IsInternalTag(tag) || Actions.InfuseRules.IsInternalTag(tag) || Actions.SecretRules.IsInternalTag(tag) || Actions.CardClassRules.IsInternalTag(tag) || Actions.HonorableKillRules.IsInternalTag(tag) || IsPrivateAdventureTag(tag);
 
         internal static Dictionary<GameTag, int> SnapshotTags(IDictionary<GameTag, int> tags) =>
             tags.Where(pair => !IsFilteredSnapshotTag(pair.Key))
@@ -115,7 +117,8 @@ namespace SabberStoneCore.Kettle
             var retiredOptions = game.IdEntityDic.Values.Where(option => option[GameTag.PARENT_CARD] > 0
                 && game.IdEntityDic.TryGetValue(option[GameTag.PARENT_CARD], out var parent)
                 && parent.ChooseOnePlayables?.Any(active => active.Id == option.Id) != true
-                && !(parent is Minion titan && Actions.TitanRules.IsActor(titan, option)));
+                && !(parent is Minion titan && Actions.TitanRules.IsActor(titan, option))
+                && !(parent is Minion ship && Actions.StarshipRules.IsLaunchActor(ship, option)));
             return new PowerHistoryResetGame { CreateGame = create, SourceIsRewind = sourceIsRewind,
                 RetiredChooseOneIds = retiredOptions.Select(option => option.Id).ToArray() };
         }
@@ -181,7 +184,9 @@ namespace SabberStoneCore.Kettle
                     tags[GameTag.ARMOR] = character is Hero armorHero && !ReferenceEquals(armorHero, armorHero.Controller?.Hero)
                         ? armorHero[GameTag.ARMOR] : character.Armor;
                 }
-                if (playable is Minion minion) tags[GameTag.SPELLPOWER] = minion.SpellPower;
+                // Omit zero SPELLPOWER on reset to match ordinary snapshots and prevent client tag-presence drift (SW_107/TTN_922).
+                if (playable is Minion minion && (minion.SpellPower != 0 || tags.ContainsKey(GameTag.SPELLPOWER)))
+                    tags[GameTag.SPELLPOWER] = minion.SpellPower;
                 if (playable is Weapon weapon)
                 {
                     tags[GameTag.ATK] = weapon.AttackDamage;
@@ -253,8 +258,10 @@ namespace SabberStoneCore.Kettle
                 if (tag == GameTag.RUSH && !(playable is Minion)) continue;
                 int effective = playable[tag];
                 int fallback = tags.TryGetValue(tag, out int value) ? value : playable.Card[tag];
-                // Freeze only differences so ordinary snapshots keep their existing tag shape.
-                if (effective != fallback) tags[tag] = effective;
+                // Freeze only differences so ordinary snapshots keep their existing tag shape;
+                // printed-Elusive cards (tag 1211) lack raw targeting tags, so always freeze their effective state.
+                if (effective != fallback || ((tag == GameTag.CANT_BE_TARGETED_BY_SPELLS || tag == GameTag.CANT_BE_TARGETED_BY_HERO_POWERS)
+                    && playable.Card.CantBeTargetedBySpells)) tags[tag] = effective;
             }
             if (!(playable is Minion)) return;
             Card registered;
@@ -454,20 +461,27 @@ namespace SabberStoneCore.Kettle
             start.BlockType == BlockType.POWER && IsHandSpawnPower(
                 string.IsNullOrEmpty(start.EffectCardId) ? sourceCardId : start.EffectCardId, start.EffectIndex ?? -1, start.Index);
 
+        // A card's own SpawnToHand effect looks for new cards that are in HAND on their FULL_ENTITY, before the rows that
+        // move them there. Retail creates every such card in HAND; only one staged earlier (a Discover pick) starts in SETASIDE.
         internal bool PrepareHandSpawn(IPlayable spawned)
         {
             var start = CurrentBlock;
-            if (start == null || !InHandSpawnPower(start, start.SourceCardId)) return false;
+            if (start == null) return false;
             for (int i = Last.Count - 1; i >= 0; i--)
             {
                 if (Last[i] is PowerHistoryBlockStart or PowerHistoryBlockEnd or PowerHistorySubSpellStart or PowerHistorySubSpellEnd)
                     break;
+                // The client writes a card's text once, when it first shows the card in hand. An entity that text names and
+                // that is linked only after the FULL has to arrive first.
+                if (Last[i] is PowerHistoryTagChange link && link.EntityId == spawned.Id && link.Value != 0
+                    && Actions.PayloadRules.ReferencesEntity(spawned.Card, link.Tag)) return false;
                 if (!(Last[i] is PowerHistoryFullEntity full) || full.Entity.Id != spawned.Id) continue;
                 // The client looks up the FULL's zone before consuming the ensuing HAND move.
                 if (full.Entity.Tags[GameTag.ZONE] is not ((int)Zone.INVALID or (int)Zone.HAND)) return false;
                 full.Entity.Tags[GameTag.ZONE] = (int)Zone.HAND;
-                // Retail Zola's origin lookup reads CREATOR on the copy, which points back to Zola.
-                if (start.SourceCardId is "LOOT_516" or "CORE_LOOT_516")
+                // The card flies from its CREATOR. Zola's copy carries the original's, so it is pointed back to Zola.
+                if (start.SourceCardId is "LOOT_516" or "CORE_LOOT_516"
+                    || !full.Entity.Tags.TryGetValue(GameTag.CREATOR, out int creator) || creator == 0)
                     full.Entity.Tags[GameTag.CREATOR] = start.Source;
                 return true;
             }
@@ -700,7 +714,7 @@ namespace SabberStoneCore.Kettle
         private static readonly HashSet<string> deckSpawnPlaySpells = new HashSet<string> {
             "AT_035", "BOT_087", "BOT_288", "BOT_511", "BRM_007", "CFM_602b", "CFM_660", "DAL_010", "DAL_060", "DAL_565",
             "DAL_582", "GIL_815", "GVG_056", "ICC_091", "ICC_215", "JAIL_882", "LOE_002", "LOE_019t", "LOE_079", "LOE_110",
-            "LOE_111", "LOOT_026", "LOOT_106", "LOOT_526", "OG_255", "UNG_851"
+            "LOE_111", "LOOT_026", "LOOT_106", "LOOT_526", "OG_255", "TLC_602t", "UNG_851"
         };
 
         public static bool IsDeckSpawnPlaySpell(string cardId) => cardId != null && deckSpawnPlaySpells.Contains(cardId);
@@ -721,7 +735,8 @@ namespace SabberStoneCore.Kettle
             return block.BlockType == BlockType.POWER && IsDeckSpawnPlaySpell(source);
         }
 
-        internal bool GeneratedShuffle(IPlayable card, bool reveal, string prefab = null, int? sourceId = null)
+        internal bool GeneratedShuffle(IPlayable card, bool reveal, string prefab = null, int? sourceId = null,
+            string effectCard = null)
         {
             int creation = Last.FindLastIndex(e => e is PowerHistoryFullEntity full && full.Entity.Id == card.Id
                 && full.Entity.Tags.TryGetValue(GameTag.ZONE, out int zone) && (zone == (int)Zone.INVALID || zone == (int)Zone.DECK));
@@ -738,12 +753,14 @@ namespace SabberStoneCore.Kettle
             full.Entity.Tags = new Dictionary<GameTag, int> {
                 [GameTag.ZONE] = (int)Zone.DECK, [GameTag.CONTROLLER] = card.Controller.PlayerId, [GameTag.ENTITY_ID] = card.Id
             };
-            bool customPrefab = !string.IsNullOrEmpty(prefab);
+            bool customPrefab = !string.IsNullOrEmpty(prefab) || effectCard != null;
             bool ownSpell = !customPrefab && InOwnDeckSpawnSpell(card);
             string scopePrefab = customPrefab ? prefab : GeneratedShufflePrefab;
             int scopeSource = sourceId ?? card.Controller.Hero.Id;
             var presentation = new List<IPowerHistoryEntry>();
-            if (!ownSpell) presentation.Add(new PowerHistorySubSpellStart { Source = scopeSource, SpellPrefabGuid = scopePrefab });
+            if (effectCard != null)
+                presentation.Add(new PowerHistoryCardSubSpell { CardId = effectCard, Source = scopeSource, RequirePublicOrigin = true });
+            else if (!ownSpell) presentation.Add(new PowerHistorySubSpellStart { Source = scopeSource, SpellPrefabGuid = scopePrefab });
             presentation.Add(full);
             // Random stacks and hidden deck copies must not gain identity through presentation.
             if (reveal) presentation.Add(PowerHistoryBuilder.ShowEntity(card));
@@ -1123,7 +1140,11 @@ namespace SabberStoneCore.Kettle
                 }
                 if (!applicable) return;
                 var start = new PowerHistorySubSpellStart { Source = _source, SpellPrefabGuid = _recipe.Prefab, RequirePublicOrigin = _requirePublicOrigin };
-                if (_recipe.Targets == VisualTargets.Resolved) start.Targets.Add(_target);
+                // The client finds a new card by its FULL_ENTITY inside the scope. One created earlier (a Discover pick) has none there,
+                // so retail names it as the target.
+                if (_recipe.Targets == VisualTargets.Resolved || _phase == VisualPhase.Create && _target != 0
+                    && !_history.Full.Skip(_full).Any(e => e is PowerHistoryFullEntity full && full.Entity.Id == _target))
+                    start.Targets.Add(_target);
                 // Retail wire (END_010b, data/rules-evidence/choose-one): META_DATA TARGET precedes SUB_SPELL_START, so a
                 // hit's lazily published TARGET stays first in its block and the scope opens after it.
                 int at = _full, atLast = _last;
@@ -1499,6 +1520,33 @@ namespace SabberStoneCore.Kettle
             if (_blocks.Count > 0) { _blocks.Peek().HasEffects = parentHadEffects; _blocks.Peek().SawEntries = parentHadEntries; }
             Full.RemoveAt(Full.Count - 1);
             Last.RemoveAt(Last.Count - 1);
+            return true;
+        }
+
+        // Unwraps a Spellstone TRIGGER block that only updated TAG_SCRIPT_DATA_NUM_1 (no CHANGE_ENTITY),
+        // keeping the TAG_CHANGE inline so the client does not play (and re-enter) the upgrade spell early.
+        internal bool UnwrapTagChangeOnlyBlock(PowerHistoryBlockStart start, bool parentHadEffects, bool parentHadEntries)
+        {
+            if (!_enabled || start == null || _blocks.Count == 0 || !ReferenceEquals(_blocks.Peek().Start, start))
+                return false;
+            int startIndex = Full.Count - 1;
+            while (startIndex >= 0 && !ReferenceEquals(Full[startIndex], start)) startIndex--;
+            if (startIndex < 0) return false;
+            int lastStartIndex = Last.Count - 1;
+            while (lastStartIndex >= 0 && !ReferenceEquals(Last[lastStartIndex], start)) lastStartIndex--;
+            if (lastStartIndex < 0) return false;
+            bool hadEntries = startIndex + 1 < Full.Count;
+            for (int i = startIndex + 1; i < Full.Count; i++)
+                if (Full[i] is not PowerHistoryTagChange tc || tc.EntityId != start.Source || tc.Tag != GameTag.TAG_SCRIPT_DATA_NUM_1)
+                    return false;
+            _blocks.Pop();
+            if (_blocks.Count > 0)
+            {
+                _blocks.Peek().HasEffects = parentHadEffects;
+                _blocks.Peek().SawEntries = parentHadEntries || hadEntries;
+            }
+            Full.RemoveAt(startIndex);
+            Last.RemoveAt(lastStartIndex);
             return true;
         }
 

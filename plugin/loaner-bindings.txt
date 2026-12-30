@@ -32,3 +32,9 @@ loaner	T	Assembly-CSharp	Hearthstone.DataModels.LoanerDecksInfoDataModel
 loaner	T	Assembly-CSharp	LoanerDeckDetailsController		
 loaner	T	Assembly-CSharp	LoanerDeckDisplay		
 loaner	T	Assembly-CSharp	LoanerDeckSelectButton		
+loaner	V	Assembly-CSharp	Assets.DeckTemplate+SourceType	LOANER	1
+loaner	V	Assembly-CSharp	FreeDeckMgr+FreeDeckStatus	TRIAL_PERIOD	4
+loaner	V	Assembly-CSharp	FreeDeckMgr+FreeDeckStatus	UNKNOWN	0
+loaner	V	Assembly-CSharp	GameSaveKeyId	RETURNING_PLAYER_EXPERIENCE	777
+loaner	V	Assembly-CSharp	GameSaveKeySubkeyId	HAS_SEEN_LOANER_DECKS_ON_FIRST_LOGIN_TRIAL_START	962
+loaner	V	Assembly-CSharp	GameSaveKeySubkeyId	LAST_LOANER_DECK_SELECTED_TEMPLATE_ID	963

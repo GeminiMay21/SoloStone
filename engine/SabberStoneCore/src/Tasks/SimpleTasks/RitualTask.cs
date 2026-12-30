@@ -12,6 +12,7 @@
 // GNU Affero General Public License for more details.
 #endregion
 using System.Collections.Generic;
+using System.Linq;
 using SabberStoneCore.Actions;
 using SabberStoneCore.Enchants;
 using SabberStoneCore.Enums;
@@ -77,9 +78,10 @@ namespace SabberStoneCore.Tasks.SimpleTasks
 				proxyCthun = game.IdEntityDic[controller.ProxyCthun];
 			}
 
+			var cthunCard = Cards.FromId("OG_280");
 			var entities = new List<IPlayable> {proxyCthun};
-			entities.AddRange(controller.BoardZone.GetAll(p => p.Card.Id.Equals("OG_280")));
-			entities.AddRange(controller.HandZone.GetAll(p => p.Card.Id.Equals("OG_280")));
+			entities.AddRange(controller.BoardZone.GetAll(p => p.Card.IsSameCardAs(cthunCard)));
+			entities.AddRange(controller.HandZone.GetAll(p => p.Card.IsSameCardAs(cthunCard)));
 
 			switch (_type)
 			{
@@ -92,12 +94,18 @@ namespace SabberStoneCore.Tasks.SimpleTasks
 								0, 0, 0);
 
 							((OngoingEnchant) p.OngoingEffect).Count += _amount - 1;
+							if (p != proxyCthun)
+							{
+								p[CthunRules.EyestalkSyncedAtk] += _amount;
+								p[CthunRules.EyestalkSyncedHp] += _amount;
+							}
 						}
 
 						break;
 					}
 
 					foreach (IPlayable p in entities)
+					{
 						if (p.OngoingEffect == null)
 						{
 							Generic.AddEnchantmentBlock(game, BuffEnchantmentCard, (IPlayable) source, p,
@@ -108,6 +116,12 @@ namespace SabberStoneCore.Tasks.SimpleTasks
 						{
 							((OngoingEnchant) p.OngoingEffect).Count += _amount;
 						}
+						if (p != proxyCthun)
+						{
+							p[CthunRules.EyestalkSyncedAtk] += _amount;
+							p[CthunRules.EyestalkSyncedHp] += _amount;
+						}
+					}
 
 					break;
 
@@ -125,9 +139,16 @@ namespace SabberStoneCore.Tasks.SimpleTasks
 
 				case RitualType.Blade:
 					foreach (IPlayable p in entities)
+					{
 						Generic.AddEnchantmentBlock(game, BladeofCThunEnchantmentCard, (IPlayable) source,
 							p, stack.Number,
 							stack.Number1, 0);
+						if (p != proxyCthun)
+						{
+							p[CthunRules.EyestalkSyncedAtk] += stack.Number;
+							p[CthunRules.EyestalkSyncedHp] += stack.Number1;
+						}
+					}
 
 					break;
 			}
@@ -143,6 +164,14 @@ namespace SabberStoneCore.Tasks.SimpleTasks
 				// Settle the proxy's accumulated stats before the ritual display reads them.
 				// The proxy is off-board, so this cannot fire a stat-gain trigger.
 				(proxyCthun.OngoingEffect as OngoingEnchant)?.Update();
+				if (_type == RitualType.Buff || _type == RitualType.Blade)
+				{
+					// Eyestalk of C'Thun: mirror Attack/Health gains only (not Taunt), idempotently.
+					foreach (var eye in controller.BoardZone.GetAll(p => CthunRules.IsEyestalk(p.Card)).OfType<Minion>())
+						CthunRules.SyncEyestalk(game, controller, (IPlayable) source, eye);
+					foreach (var eye in controller.HandZone.GetAll(p => CthunRules.IsEyestalk(p.Card)).OfType<Minion>())
+						CthunRules.SyncEyestalk(game, controller, (IPlayable) source, eye);
+				}
 				if (game.History)
 					PowerHistoryCthunRitual.Publish(source, controller, proxyCthun);
 			}

@@ -265,6 +265,77 @@ public sealed partial class LocalProfile
         }
     }
 
+    internal sealed class CollectionAchievementTracker
+    {
+        private readonly Dictionary<string, int> owned;
+        private readonly Dictionary<string, List<(int Roster, int Required)>> watchers;
+        private readonly int[] missing;
+        internal bool Done { get; private set; }
+
+        internal CollectionAchievementTracker(LocalProfileData profile)
+        {
+            if (profile.Achievements.Unlocks.Any(row => row.Id == "the-complete-works"))
+            {
+                Done = true;
+                return;
+            }
+            var rosters = ExpansionRosters();
+            owned = RealOwnedCollection(profile);
+            watchers = new Dictionary<string, List<(int, int)>>(StringComparer.Ordinal);
+            missing = new int[rosters.Count];
+            int index = 0;
+            foreach (var roster in rosters)
+            {
+                foreach (var card in roster.Value)
+                {
+                    string group = LocalCardCatalog.CopyGroup(card.Id);
+                    int required = Playset(card.Id);
+                    if (owned.TryGetValue(group, out int count) && count >= required) continue;
+                    missing[index]++;
+                    if (!watchers.TryGetValue(group, out var list))
+                    {
+                        list = new List<(int, int)>();
+                        watchers[group] = list;
+                    }
+                    list.Add((index, required));
+                }
+                if (missing[index] == 0)
+                {
+                    // Already satisfied before this batch started.
+                    ReconcileCollectionAchievement(profile);
+                    Done = true;
+                    return;
+                }
+                index++;
+            }
+        }
+
+        internal void OnPackDrawn(LocalProfileData next, IEnumerable<LocalPackCard> drawn)
+        {
+            if (Done || drawn == null) return;
+            bool completed = false;
+            foreach (var card in drawn)
+            {
+                if (card?.Id == null) continue;
+                string group = LocalCardCatalog.CopyGroup(card.Id);
+                int before = owned.TryGetValue(group, out int count) ? count : 0;
+                int after = checked(before + 1);
+                owned[group] = after;
+                if (!watchers.TryGetValue(group, out var list)) continue;
+                for (int i = list.Count - 1; i >= 0; i--)
+                {
+                    var (roster, required) = list[i];
+                    if (after < required) continue;
+                    list.RemoveAt(i);
+                    if (--missing[roster] == 0) completed = true;
+                }
+            }
+            if (!completed) return;
+            ReconcileCollectionAchievement(next);
+            Done = true;
+        }
+    }
+
     internal static void ReconcileCollectionAchievement(LocalProfileData next)
     {
         if (next.Achievements.Unlocks.Any(row => row.Id == "the-complete-works")) return;
@@ -301,8 +372,7 @@ public sealed partial class LocalProfile
         if (DalaranHeistAchievements.IsFeat(id)) return RunModePaused(DalaranHeistAchievements.Mode);
         if (TombsOfTerrorAchievements.IsFeat(id)) return RunModePaused(TombsOfTerrorAchievements.Mode);
         if (!SoloBrawlAchievements.IsFeat(id)) return false;
-        foreach (var brawl in SoloBrawlAchievements.Brawls)
-            if (string.Equals(brawl.FeatId, id, StringComparison.Ordinal)) return RunModePaused(brawl.Mode);
+        if (SoloBrawlAchievements.ModeForFeat(id) is string brawlMode) return RunModePaused(brawlMode);
         return SoloBrawlAchievements.Brawls.All(brawl => RunModePaused(brawl.Mode));
     }
 
@@ -662,6 +732,12 @@ public sealed partial class LocalProfile
             var run = slot.Run;
             if (run == null || run.DebugRun || run.Status != "Won" || run.DefinitionVersion != 1
                 || run.Defeated.Count != brawl.Rounds || clears == 0) continue;
+            if (brawl.Mode == "blackrock-crash")
+            {
+                if (run.Hero == "TB_EVILBRM_RafaamH" || run.Class == "WARLOCK") Add(SoloBrawlAchievements.BlackrockRafaam);
+                if (run.CompletedSeconds > 0 && run.CompletedSeconds <= 3600) Add(SoloBrawlAchievements.BlackrockUnder60);
+                if (run.CompletedSeconds > 0 && run.CompletedSeconds <= 2400) Add(SoloBrawlAchievements.BlackrockUnder40);
+            }
             int wins = 0;
             foreach (string fought in run.BossesFought)
                 if (wins < run.Defeated.Count && fought == run.Defeated[wins]) wins++;
@@ -1000,7 +1076,12 @@ public sealed partial class LocalProfile
         return owned;
     }
 
-    private static IReadOnlyDictionary<string, EngineCard[]> ExpansionRosters()
+    private static readonly Lazy<IReadOnlyDictionary<string, EngineCard[]>> expansionRosters =
+        new Lazy<IReadOnlyDictionary<string, EngineCard[]>>(BuildExpansionRosters);
+
+    private static IReadOnlyDictionary<string, EngineCard[]> ExpansionRosters() => expansionRosters.Value;
+
+    private static IReadOnlyDictionary<string, EngineCard[]> BuildExpansionRosters()
     {
 #if ENGINE_SOURCE
         var all = LocalShop.StandardCollectionCards.Where(card => card != null && !LocalCardCatalog.IsCore(card.Id)).ToArray();

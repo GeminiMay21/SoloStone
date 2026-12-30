@@ -14,7 +14,7 @@ namespace SabberStoneCore.Actions
     {
         public static bool IsGrant(Enchantment actor) => IsGrantCard(actor.Card.Id);
 
-        public static bool IsGrantCard(string id) => id is "CAP_002e" or "CAP_101e" or "CAP_402e" or "CAP_802e1" or "RLK_822e2";
+        public static bool IsGrantCard(string id) => id is "CAP_002e" or "CAP_101e" or "CAP_402e" or "CAP_802e1" or "WW_379e" or "RLK_822e2";
 
         internal static void HandExit(IPlayable bearer, bool trade = false)
         {
@@ -35,10 +35,11 @@ namespace SabberStoneCore.Actions
         public static void Handoff(IPlayable source, string enchantment, bool pirate = false)
         {
             var c = source.Controller;
-            var candidates = c.HandZone.Where(p => p.Cost <= c.RemainingMana
-                && (!pirate || p.Card.IsRace(Race.PIRATE))).ToArray();
-            if (candidates.Length != 0)
-                Grant(source, candidates[c.Game.Random.Next(candidates.Length)], enchantment);
+            var eligible = c.HandZone.Where(p => !pirate || p.Card.IsRace(Race.PIRATE)).ToArray();
+            if (eligible.Length == 0) return;
+            var affordable = eligible.Where(p => p.Cost <= c.RemainingMana).ToArray();
+            var candidates = affordable.Length != 0 ? affordable : eligible;
+            Grant(source, candidates[c.Game.Random.Next(candidates.Length)], enchantment);
         }
 
         public static Trigger AfterPlay(ISimpleTask payload) => new Trigger(TriggerType.AFTER_PLAY_CARD) {

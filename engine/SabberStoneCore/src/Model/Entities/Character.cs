@@ -65,8 +65,9 @@ namespace SabberStoneCore.Model.Entities
 		/// <param name="damage"></param>
 		/// <param name="waveArtificers">Mo'arg count at the start of a simultaneous spell damage wave.</param>
 		/// <param name="fatigue">The source hero represents an environmental hit, including on redirection.</param>
+		/// <param name="waveEnchanters">Enchanter count at the start of a simultaneous damage wave.</param>
 		/// <returns>Resolved Health damage, plus Armor lost for direct combat hits.</returns>
-		int TakeDamage(IPlayable source, int damage, bool combat = false, bool outgoingApplied = false, int? waveArtificers = null, bool fatigue = false);
+		int TakeDamage(IPlayable source, int damage, bool combat = false, bool outgoingApplied = false, int? waveArtificers = null, bool fatigue = false, int? waveEnchanters = null);
 
 		/// <summary>
 		/// This character gets healed by a certain other entity.
@@ -168,6 +169,8 @@ namespace SabberStoneCore.Model.Entities
 						return HasStealth ? 1 : 0;
 					case GameTag.IMMUNE:
 						return IsImmune ? 1 : 0;
+					case GameTag.CANT_ATTACK:
+						return CantAttack ? 1 : 0;
 					case GameTag.TAUNT:
 						return HasTaunt ? 1 : 0;
 					case GameTag.CANT_BE_TARGETED_BY_SPELLS:
@@ -353,25 +356,26 @@ namespace SabberStoneCore.Model.Entities
 		/// <param name="outgoingApplied">Redirected damage already passed the source modifiers.</param>
 		/// <param name="waveArtificers">Mo'arg count at the start of a simultaneous spell damage wave.</param>
 		/// <param name="fatigue">The source hero represents an environmental hit, including on redirection.</param>
+		/// <param name="waveEnchanters">Enchanter count at the start of a simultaneous damage wave.</param>
 		/// <returns>Resolved Health damage, plus Armor lost for direct combat hits.</returns>
-		public int TakeDamage(IPlayable source, int damage, bool combat = false, bool outgoingApplied = false, int? waveArtificers = null, bool fatigue = false)
+		public int TakeDamage(IPlayable source, int damage, bool combat = false, bool outgoingApplied = false, int? waveArtificers = null, bool fatigue = false, int? waveEnchanters = null)
 		{
 			if (damage > 0 && this is Minion original)
 			{
 				var recipient = Actions.CombatRules.AdjacentDamageRecipient(original);
 				if (recipient != original)
 				{
-					int dealt = recipient.ApplyDamage(source, damage, combat, outgoingApplied, waveArtificers, fatigue);
+					int dealt = recipient.ApplyDamage(source, damage, combat, outgoingApplied, waveArtificers, fatigue, waveEnchanters);
 					// Attack handles direct hits. The protected combatant still took zero damage.
 					if (combat && dealt > 0 && source is Minion freezer && freezer.Freeze)
 						Game.Facts.Freeze(recipient, freezer);
 					return 0;
 				}
 			}
-			return ApplyDamage(source, damage, combat, outgoingApplied, waveArtificers, fatigue);
+			return ApplyDamage(source, damage, combat, outgoingApplied, waveArtificers, fatigue, waveEnchanters);
 		}
 
-		private int ApplyDamage(IPlayable source, int damage, bool combat, bool outgoingApplied, int? waveArtificers, bool fatigue)
+		private int ApplyDamage(IPlayable source, int damage, bool combat, bool outgoingApplied, int? waveArtificers, bool fatigue, int? waveEnchanters)
 		{
 			Game game = Game;
 			using var damageHit = _history ? game.PowerHistory.DamageHit() : null;
@@ -380,12 +384,22 @@ namespace SabberStoneCore.Model.Entities
                 || source is Weapon weaponSource && weaponSource.Card.Id == "BE_000";
 			var minion = this as Minion;
             if (!fatigue && !outgoingApplied) damage = Actions.CombatRules.Outgoing(source, damage);
+            if (!fatigue && !outgoingApplied && minion != null)
+            {
+                int minionFactor = Actions.CombatRules.MinionDamageMultiplier(source);
+                if (minionFactor > 1) damage = (int)Math.Min(int.MaxValue, (long)damage * minionFactor);
+            }
             // Mo'arg Artificer (BT_733): minions take double damage from spells; heroes and every
             // non-spell source keep the printed amount.
             if (source is Spell && minion != null)
                 damage = Actions.DamageArithmetic.Double(damage, waveArtificers ?? Actions.SpellDamageRules.CountMoargArtificers(game));
+            if (minion != null && minion.Controller != game.CurrentPlayer)
+                damage = Actions.DamageArithmetic.Double(damage, waveEnchanters ?? Actions.SpellDamageRules.CountEnchanters(game.CurrentPlayer));
             if (minion != null) damage = Actions.DamageArithmetic.Double(damage, Actions.CombatRules.TarMultiplier(game));
+            if (minion != null && CardSets.Client.WildEffectHooks.MinionDamageDoubleCount != null)
+                damage = Actions.DamageArithmetic.Double(damage, CardSets.Client.WildEffectHooks.MinionDamageDoubleCount(minion, source));
             if (Actions.CombatRules.PreventsFire(source.Card.Type, source.Card[GameTag.SPELL_SCHOOL], this)) return 0;
+            if (hero != null && source != null && Actions.ShudderblockRules.BlocksHeroDamage(source, hero)) return 0;
 
 			// Retail (Tyrande/Eternal Firebolt clip): a granted repeat fires at the victim the earlier cast
 			// killed, and that second hit still registers on the corpse in the graveyard. The allowance is
@@ -417,12 +431,33 @@ namespace SabberStoneCore.Model.Entities
                     game.PowerHistory.Add(new PowerHistoryMetaData { Type = MetaDataType.DAMAGE,
                         Data = 0, Info = new List<int> { Id } });
                 }
-				if (!Actions.DeathContextRules.KeepShield(this)) HasDivineShield = false;
+				bool shieldAura = Actions.DeathContextRules.HasShieldAura(this);
+				bool kept = Actions.DeathContextRules.KeepShield(this);
+				if (_history && shieldAura)
+					game.PowerHistory.Add(PowerHistoryBuilder.TagChange(Id,
+						Actions.DeathContextRules.DivineShieldDamage,
+						kept ? this[Actions.DeathContextRules.ShieldHits] : 3));
+				if (!kept) HasDivineShield = false;
 				return 0;
 			}
 
 			if (Actions.CombatRules.PreventsHeroDamage(hero)) return 0;
 			if (!IsImmune && Actions.CombatRules.ReplaceDamage(hero, damage)) return 0;
+			if (!IsImmune && Actions.CombatRules.RedirectHeroDamage(hero, source, damage, combat, fatigue)) return 0;
+            if (hero != null && damage > 0 && !IsImmune
+                && hero[Actions.CombatRules.HeroDamageRedirectGuard] == 0
+                && Actions.CombatRules.HasHeroDamageRedirect(hero))
+            {
+                hero[Actions.CombatRules.HeroDamageRedirectGuard] = 1;
+                try
+                {
+                    hero.Controller.Opponent.Hero.TakeDamage(source, damage, combat, outgoingApplied: true, waveArtificers, fatigue);
+                }
+                finally { hero.NativeTags.Remove(Actions.CombatRules.HeroDamageRedirectGuard); }
+                return 0;
+            }
+            if (hero != null && damage > 0 && !IsImmune)
+                damage = Actions.DamageArithmetic.Add(damage, Actions.CombatRules.ExtraHeroDamage(hero));
 
             damage = Actions.CombatRules.CapHeroDamage(hero, damage);
 			int armor = hero?.Armor ?? 0;
@@ -542,6 +577,7 @@ namespace SabberStoneCore.Model.Entities
 
             using var reactionHistory = _history ? game.PowerHistory.DamageReaction() : null;
             Actions.SwapRules.DamageResolved(this, dealt);
+            if (hero != null && dealt > 0) Actions.QuestRules.HeroDamageTaken(hero, dealt);
             Actions.NativeTailRules.DamageResolved(this, dealt);
             Actions.StatDamageRules.Resolved(source, dealt);
 
@@ -559,6 +595,11 @@ namespace SabberStoneCore.Model.Entities
 				ISimpleTask task = keywordSource is Hero h ? h.Weapon.Card.Power.OverkillTask : keywordSource.Card.Power.OverkillTask;
 				game.TaskQueue.Enqueue(task, keywordSource.Controller, keywordSource, null);
 			}
+
+            bool poisonOnlyFatal = poisonSource != null && (amount < healthBefore || Health > 0);
+            if (fatalCandidate)
+                Actions.HonorableKillRules.OnDamageResolved(source, this, healthBefore, amount, combat, healthReplaced, poisonOnlyFatal, fatigue, corpseHit);
+            Actions.FrenzyRules.OnDamageSurvived(minion, source, dealt);
 
 			game.ProcessTasks();
 			game.TaskQueue.EndEvent();
@@ -661,6 +702,8 @@ namespace SabberStoneCore.Model.Entities
 		/// <param name="armor"></param>
 		public void GainArmor(IPlayable source, int armor)
 		{
+			if (source is HeroPower && this is Hero && ReferenceEquals(Controller.Hero, this) && armor > 0)
+				armor += Controller[Actions.FestivalHandRules.HeroPowerExtraArmor];
 			Game.Log(LogLevel.INFO, BlockType.ACTION, "Character", !Game.Logging? "":$"{this} gaining armor for {armor}.");
 			using (Game.History ? Game.PowerHistory.Visual(Game, Presentation.VisualPhase.Armor, source, this) : null)
 				Armor += armor;
@@ -955,11 +998,11 @@ namespace SabberStoneCore.Model.Entities
 		{
 			get
 			{
-                if (Actions.PlayLockRules.IsSleeping(this) || Actions.TemporaryRules.BlocksAttack(this)) return true;
+                if ((AuraEffects?.CantAttack ?? false) || Actions.PlayLockRules.IsSleeping(this) || Actions.TemporaryRules.BlocksAttack(this)) return true;
 				if (!_data.TryGetValue(GameTag.CANT_ATTACK, out int value))
-					return Card.CantAttack;
+					return Card.CantAttack || AuraEffects?.CantAttack == true;
 				
-				return value > 0;
+				return value > 0 || AuraEffects?.CantAttack == true;
 			}
 			set => this[GameTag.CANT_ATTACK] = value ? 1 : 0;
 		}

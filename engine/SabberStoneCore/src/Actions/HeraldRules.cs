@@ -142,12 +142,11 @@ namespace SabberStoneCore.Actions
                     Generic.SummonBlock(controller.Game, minion, position, source);
                 id = minion.Id;
             }
-            if (controller.Game.History)
-            {
-                using (controller.Game.PowerHistory.SubSpell(BuffPrefab, 0)) { }
-            }
             // Provisional ordering: summon at the old tier; even a full board advances the count.
-            controller[Progress] = Count(controller) + 1;
+            // Wrap the player tag 4327 increment inside BuffPrefab so SpellUtils.CanAddPowerTargets
+            // sees a task instead of silently dropping an empty sub-spell (#813).
+            using (controller.Game.History ? controller.Game.PowerHistory.SubSpell(BuffPrefab, 0) : null)
+                controller[Progress] = Count(controller) + 1;
             return id;
         }
         public static void ConfigureSummon(IPlayable entity, int tier)
@@ -173,7 +172,7 @@ namespace SabberStoneCore.Actions
                 if (candidates.Length == 0) return;
                 var victim = candidates[source.Game.Random.Next(candidates.Length)];
                 source.Game.OnRandomHappened(true);
-                if (!DrawReplacementRules.DestroyOffboard(victim)) owner.Opponent.GraveyardZone.Add(owner.Opponent.DeckZone.Remove(victim));
+                DrawReplacementRules.DestroyOffboardCard(victim, source);
             }
             else
             {

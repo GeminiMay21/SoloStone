@@ -123,7 +123,7 @@ static partial class Program
         Check(code(_=>{})==48,"a changed client file is a refusal, not a hook failure");
         Installer.Uninstall(root,new string[0]);
         string probe=PluginSource("OfflineProbe.cs");
-        Check(Regex.IsMatch(probe,@"#if SOLOSTONE_INSTALLER\s+if \(error is InstallerRefusal refusal\).*?Application\.Quit\(refusal\.ExitCode\);.*?#endif\s+Logger\.LogFatal\(""Offline probe initialization failed",RegexOptions.Singleline),"the plugin exits with the refusal's code, behind the symbol");
+        Check(Regex.IsMatch(probe,@"#if SOLOSTONE_INSTALLER\s+if \(error is InstallerRefusal refusal\).*?RequestQuit\(refusal\.ExitCode\);.*?#endif\s+Logger\.LogFatal\(""Offline probe initialization failed",RegexOptions.Singleline),"the plugin exits with the refusal's code, behind the symbol");
         // A rule repair only helps if the recheck found a broken rule.
         var model=new LauncherModel();
         string host=Source("WindowsHost.cs");

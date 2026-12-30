@@ -22,7 +22,20 @@ internal static class DeckRecordChecks
         foreach (var date in legacy.Descendants("SettledUtc").ToList()) date.Remove();
         legacy.Save(path);
         using (var p = new LocalProfile(path))
+        {
             Check(p.DeckStatsBook().Single(entry => entry.Key == "mage").Stats.Wins == 1, "legacy win lists the deck without a settlement timestamp");
+            Play(p, "priest", "Won", 11);
+            Play(p, "priest", "Lost", 12, mode: CasualRules.Mode);
+            var book = p.DeckStatsBook();
+            Check(book.Count == 2 && book[0].Key == "priest" && book[1].Key == "mage", "DeckStatsBook orders most played first");
+            foreach (var entry in book)
+            {
+                var expected = p.DeckStatsFor(entry.Key);
+                Check(entry.Stats.Wins == expected.Wins && entry.Stats.Losses == expected.Losses
+                    && entry.Stats.RankedWins == expected.RankedWins && entry.Stats.CasualLosses == expected.CasualLosses
+                    && entry.Stats.Games == expected.Games, "single-pass DeckStatsBook matches DeckStatsFor: " + entry.Key);
+            }
+        }
         Console.WriteLine("PASS deck record: fold (W/L/concede/abandon/tie, Ranked+Casual split, other decks, legacy custom key, unsettled rows), text, "
             + "settlement counted once (win, loss, concede, tie, replay, restart, abandon, rematch, debug scenario), nothing stored in the save");
     }
